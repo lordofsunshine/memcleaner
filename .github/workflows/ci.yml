@@ -1,0 +1,192 @@
+name: build-test-and-installers
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  windows-build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+      - name: Publish Windows 10 and 11 application
+        run: dotnet publish windows-10-11/source/src/MemCleaner/MemCleaner.csproj -c Release -o windows-10-11/source/publish
+      - name: Build Windows XP application
+        run: dotnet build windows-xp/source/MemCleanerLegacy/MemCleanerLegacy.csproj -c Release
+      - name: Build Windows Vista application
+        run: dotnet build windows-vista/source/MemCleanerLegacy/MemCleanerLegacy.csproj -c Release
+      - name: Build Windows 7 and 8.1 application
+        run: dotnet build windows-7-8.1/source/MemCleanerLegacy/MemCleanerLegacy.csproj -c Release
+      - name: Run unit checks
+        run: dotnet run --project tests/MemCleaner.Tests/MemCleaner.Tests.csproj -c Release
+      - name: Validate source and installer configuration
+        run: python tools/validate_project.py --built
+      - name: Sign application binaries and generate checksums
+        shell: pwsh
+        run: ./tools/Sign-And-Hash.ps1 -Root $PWD
+      - name: Upload application outputs and checksums
+        uses: actions/upload-artifact@v4
+        with:
+          name: memcleaner-applications-and-checksums
+          path: |
+            SHA256SUMS.txt
+            windows-10-11/source/publish/MemCleaner.exe
+            windows-xp/source/MemCleanerLegacy/bin/Release/MemCleaner.exe
+            windows-vista/source/MemCleanerLegacy/bin/Release/MemCleaner.exe
+            windows-7-8.1/source/MemCleanerLegacy/bin/Release/MemCleaner.exe
+
+  installer-xp:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - name: Build XP application
+        run: dotnet build windows-xp/source/MemCleanerLegacy/MemCleanerLegacy.csproj -c Release
+      - name: Install XP-compatible Inno Setup 5.6.1
+        shell: pwsh
+        run: choco install innosetup --version=5.6.1 --yes --no-progress --allow-downgrade
+      - name: Sign XP application
+        shell: pwsh
+        run: ./tools/Sign-And-Hash.ps1 -Root $PWD
+      - name: Compile XP installer
+        shell: pwsh
+        run: |
+          $compiler = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 5/ISCC.exe'
+          if (-not (Test-Path $compiler)) { throw 'Inno Setup 5.6.1 compiler was not found.' }
+          $probe = Join-Path ([System.IO.Path]::GetTempPath()) ('inno-probe-' + [Guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Path $probe | Out-Null
+          Set-Content -LiteralPath (Join-Path $probe 'probe.iss') -Encoding ASCII -Value @(
+            '[Setup]',
+            'AppName=version probe',
+            'AppVerName=version probe',
+            'DefaultDirName={tmp}\memcleaner-version-probe',
+            ('OutputDir=' + $probe),
+            'OutputBaseFilename=probe'
+          )
+          $output = (& $compiler (Join-Path $probe 'probe.iss') 2>&1 | Out-String)
+          Remove-Item -LiteralPath $probe -Recurse -Force -ErrorAction SilentlyContinue
+          $match = [regex]::Match($output, 'Compiler engine version: Inno Setup (\d+\.\d+\.\d+)')
+          if (-not $match.Success) { throw 'The Inno Setup compiler version could not be determined.' }
+          $version = $match.Groups[1].Value
+          if ($version -notmatch '^5\.6\.1(\.|$)') { throw "Unexpected Inno Setup version: $version" }
+          & $compiler 'windows-xp/source/installer/legacy-xp.iss'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Generate hashes
+        shell: pwsh
+        run: ./tools/Sign-And-Hash.ps1 -Root $PWD
+      - uses: actions/upload-artifact@v4
+        with:
+          name: memcleaner-installer-windows-xp
+          path: |
+            windows-xp/installer/*.exe
+            SHA256SUMS.txt
+
+  installer-vista:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - name: Build Vista application
+        run: dotnet build windows-vista/source/MemCleanerLegacy/MemCleanerLegacy.csproj -c Release
+      - name: Install Vista-compatible Inno Setup 6.2.2
+        shell: pwsh
+        run: choco install innosetup --version=6.2.2 --yes --no-progress --allow-downgrade
+      - name: Sign Vista application
+        shell: pwsh
+        run: ./tools/Sign-And-Hash.ps1 -Root $PWD
+      - name: Compile Vista installer
+        shell: pwsh
+        run: |
+          $compiler = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6/ISCC.exe'
+          if (-not (Test-Path $compiler)) { throw 'Inno Setup 6.2.2 compiler was not found.' }
+          $probe = Join-Path ([System.IO.Path]::GetTempPath()) ('inno-probe-' + [Guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Path $probe | Out-Null
+          Set-Content -LiteralPath (Join-Path $probe 'probe.iss') -Encoding ASCII -Value @(
+            '[Setup]',
+            'AppName=version probe',
+            'AppVerName=version probe',
+            'DefaultDirName={tmp}\memcleaner-version-probe',
+            ('OutputDir=' + $probe),
+            'OutputBaseFilename=probe'
+          )
+          $output = (& $compiler (Join-Path $probe 'probe.iss') 2>&1 | Out-String)
+          Remove-Item -LiteralPath $probe -Recurse -Force -ErrorAction SilentlyContinue
+          $match = [regex]::Match($output, 'Compiler engine version: Inno Setup (\d+\.\d+\.\d+)')
+          if (-not $match.Success) { throw 'The Inno Setup compiler version could not be determined.' }
+          $version = $match.Groups[1].Value
+          if ($version -notmatch '^6\.2\.2(\.|$)') { throw "Unexpected Inno Setup version: $version" }
+          & $compiler 'windows-vista/source/installer/legacy-vista.iss'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Generate hashes
+        shell: pwsh
+        run: ./tools/Sign-And-Hash.ps1 -Root $PWD
+      - uses: actions/upload-artifact@v4
+        with:
+          name: memcleaner-installer-windows-vista
+          path: |
+            windows-vista/installer/*.exe
+            SHA256SUMS.txt
+
+  installers-windows-7-and-newer:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - name: Build Windows 7 and 8.1 application
+        run: dotnet build windows-7-8.1/source/MemCleanerLegacy/MemCleanerLegacy.csproj -c Release
+      - name: Publish Windows 10 and 11 application
+        run: dotnet publish windows-10-11/source/src/MemCleaner/MemCleaner.csproj -c Release -o windows-10-11/source/publish
+      - name: Install Inno Setup 7.1.1
+        shell: pwsh
+        run: winget install --id JRSoftware.InnoSetup.7 --exact --version 7.1.1 --silent --accept-package-agreements --accept-source-agreements
+      - name: Sign Windows 7, 8.1, 10 and 11 applications
+        shell: pwsh
+        run: ./tools/Sign-And-Hash.ps1 -Root $PWD
+      - name: Compile Windows 7, 8.1, 10 and 11 installers
+        shell: pwsh
+        run: |
+          $compiler = Get-ChildItem -Path $env:ProgramFiles, ${env:ProgramFiles(x86)} -Filter ISCC.exe -File -Recurse -ErrorAction SilentlyContinue | Where-Object { $_.FullName -match 'Inno Setup 7' } | Select-Object -First 1 -ExpandProperty FullName
+          if (-not $compiler) { throw 'Inno Setup 7.1.1 compiler was not found.' }
+          $probe = Join-Path ([System.IO.Path]::GetTempPath()) ('inno-probe-' + [Guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Path $probe | Out-Null
+          Set-Content -LiteralPath (Join-Path $probe 'probe.iss') -Encoding ASCII -Value @(
+            '[Setup]',
+            'AppName=version probe',
+            'AppVerName=version probe',
+            'DefaultDirName={tmp}\memcleaner-version-probe',
+            ('OutputDir=' + $probe),
+            'OutputBaseFilename=probe'
+          )
+          $output = (& $compiler (Join-Path $probe 'probe.iss') 2>&1 | Out-String)
+          Remove-Item -LiteralPath $probe -Recurse -Force -ErrorAction SilentlyContinue
+          $match = [regex]::Match($output, 'Compiler engine version: Inno Setup (\d+\.\d+\.\d+)')
+          if (-not $match.Success) { throw 'The Inno Setup compiler version could not be determined.' }
+          $version = $match.Groups[1].Value
+          if ($version -notmatch '^7\.1\.1(\.|$)') { throw "Unexpected Inno Setup version: $version" }
+          & $compiler 'windows-7-8.1/source/installer/legacy-win7.iss'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $compiler 'windows-10-11/source/installer/memcleaner.iss'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Generate hashes
+        shell: pwsh
+        run: ./tools/Sign-And-Hash.ps1 -Root $PWD
+      - uses: actions/upload-artifact@v4
+        with:
+          name: memcleaner-installers-windows-7-and-newer
+          path: |
+            windows-7-8.1/installer/*.exe
+            windows-10-11/installer/*.exe
+            SHA256SUMS.txt

@@ -27,7 +27,21 @@ jobs:
         run: |
           $compiler = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 5/ISCC.exe'
           if (-not (Test-Path $compiler)) { throw 'Inno Setup 5.6.1 compiler was not found.' }
-          $version = (Get-Item $compiler).VersionInfo.FileVersion
+          $probe = Join-Path ([System.IO.Path]::GetTempPath()) ('inno-probe-' + [Guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Path $probe | Out-Null
+          Set-Content -LiteralPath (Join-Path $probe 'probe.iss') -Encoding ASCII -Value @(
+            '[Setup]',
+            'AppName=version probe',
+            'AppVerName=version probe',
+            'DefaultDirName={tmp}\memcleaner-version-probe',
+            ('OutputDir=' + $probe),
+            'OutputBaseFilename=probe'
+          )
+          $output = (& $compiler (Join-Path $probe 'probe.iss') 2>&1 | Out-String)
+          Remove-Item -LiteralPath $probe -Recurse -Force -ErrorAction SilentlyContinue
+          $match = [regex]::Match($output, 'Compiler engine version: Inno Setup (\d+\.\d+\.\d+)')
+          if (-not $match.Success) { throw 'The Inno Setup compiler version could not be determined.' }
+          $version = $match.Groups[1].Value
           if ($version -notmatch '^5\.6\.1(\.|$)') { throw "Unexpected Inno Setup version: $version" }
           & $compiler 'windows-xp/source/installer/legacy-xp.iss'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -54,7 +68,21 @@ jobs:
         run: |
           $compiler = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6/ISCC.exe'
           if (-not (Test-Path $compiler)) { throw 'Inno Setup 6.2.2 compiler was not found.' }
-          $version = (Get-Item $compiler).VersionInfo.FileVersion
+          $probe = Join-Path ([System.IO.Path]::GetTempPath()) ('inno-probe-' + [Guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Path $probe | Out-Null
+          Set-Content -LiteralPath (Join-Path $probe 'probe.iss') -Encoding ASCII -Value @(
+            '[Setup]',
+            'AppName=version probe',
+            'AppVerName=version probe',
+            'DefaultDirName={tmp}\memcleaner-version-probe',
+            ('OutputDir=' + $probe),
+            'OutputBaseFilename=probe'
+          )
+          $output = (& $compiler (Join-Path $probe 'probe.iss') 2>&1 | Out-String)
+          Remove-Item -LiteralPath $probe -Recurse -Force -ErrorAction SilentlyContinue
+          $match = [regex]::Match($output, 'Compiler engine version: Inno Setup (\d+\.\d+\.\d+)')
+          if (-not $match.Success) { throw 'The Inno Setup compiler version could not be determined.' }
+          $version = $match.Groups[1].Value
           if ($version -notmatch '^6\.2\.2(\.|$)') { throw "Unexpected Inno Setup version: $version" }
           & $compiler 'windows-vista/source/installer/legacy-vista.iss'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -83,7 +111,21 @@ jobs:
         run: |
           $compiler = Get-ChildItem -Path $env:ProgramFiles, ${env:ProgramFiles(x86)} -Filter ISCC.exe -File -Recurse -ErrorAction SilentlyContinue | Where-Object { $_.FullName -match 'Inno Setup 7' } | Select-Object -First 1 -ExpandProperty FullName
           if (-not $compiler) { throw 'Inno Setup 7.1.1 compiler was not found.' }
-          $version = (Get-Item $compiler).VersionInfo.FileVersion
+          $probe = Join-Path ([System.IO.Path]::GetTempPath()) ('inno-probe-' + [Guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Path $probe | Out-Null
+          Set-Content -LiteralPath (Join-Path $probe 'probe.iss') -Encoding ASCII -Value @(
+            '[Setup]',
+            'AppName=version probe',
+            'AppVerName=version probe',
+            'DefaultDirName={tmp}\memcleaner-version-probe',
+            ('OutputDir=' + $probe),
+            'OutputBaseFilename=probe'
+          )
+          $output = (& $compiler (Join-Path $probe 'probe.iss') 2>&1 | Out-String)
+          Remove-Item -LiteralPath $probe -Recurse -Force -ErrorAction SilentlyContinue
+          $match = [regex]::Match($output, 'Compiler engine version: Inno Setup (\d+\.\d+\.\d+)')
+          if (-not $match.Success) { throw 'The Inno Setup compiler version could not be determined.' }
+          $version = $match.Groups[1].Value
           if ($version -notmatch '^7\.1\.1(\.|$)') { throw "Unexpected Inno Setup version: $version" }
           & $compiler 'windows-7-8.1/source/installer/legacy-win7.iss'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
