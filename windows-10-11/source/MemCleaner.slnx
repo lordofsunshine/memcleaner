@@ -2,4 +2,7 @@
   <Folder Name="/src/">
     <Project Path="src/MemCleaner/MemCleaner.csproj" />
   </Folder>
+  <Folder Name="/tests/">
+    <Project Path="../../tests/MemCleaner.Tests/MemCleaner.Tests.csproj" />
+  </Folder>
 </Solution>

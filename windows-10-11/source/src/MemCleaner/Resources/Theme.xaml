@@ -8,8 +8,6 @@
     <SolidColorBrush x:Key="WindowBrush" Color="#0B0D0C" />
     <SolidColorBrush x:Key="SidebarBrush" Color="#090B0A" />
     <SolidColorBrush x:Key="SurfaceBrush" Color="#121614" />
-    <SolidColorBrush x:Key="SurfaceAltBrush" Color="#171C19" />
-    <SolidColorBrush x:Key="ElevatedBrush" Color="#1C2320" />
     <SolidColorBrush x:Key="BorderLineBrush" Color="#222A26" />
     <SolidColorBrush x:Key="BorderSoftBrush" Color="#1A201D" />
     <SolidColorBrush x:Key="TextBrush" Color="#E6EDE8" />
@@ -20,7 +18,6 @@
     <SolidColorBrush x:Key="AccentSoftBrush" Color="#15251C" />
     <SolidColorBrush x:Key="AccentBorderBrush" Color="#254130" />
     <SolidColorBrush x:Key="WarningBrush" Color="#E2B45F" />
-    <SolidColorBrush x:Key="DangerBrush" Color="#E2695F" />
 
     <LinearGradientBrush x:Key="AccentGradient" StartPoint="0,0" EndPoint="0,1">
         <GradientStop Color="#48E593" Offset="0" />

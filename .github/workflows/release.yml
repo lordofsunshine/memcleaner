@@ -1,0 +1,154 @@
+name: release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  installer-xp:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - name: Build Windows XP application
+        run: dotnet build windows-xp/source/MemCleanerLegacy/MemCleanerLegacy.csproj -c Release
+      - name: Install Inno Setup 5.6.1
+        shell: pwsh
+        run: choco install innosetup --version=5.6.1 --yes --no-progress --allow-downgrade
+      - name: Compile Windows XP installer
+        shell: pwsh
+        run: |
+          $compiler = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 5/ISCC.exe'
+          if (-not (Test-Path $compiler)) { throw 'Inno Setup 5.6.1 compiler was not found.' }
+          $version = (Get-Item $compiler).VersionInfo.FileVersion
+          if ($version -notmatch '^5\.6\.1(\.|$)') { throw "Unexpected Inno Setup version: $version" }
+          & $compiler 'windows-xp/source/installer/legacy-xp.iss'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: installer-xp
+          path: windows-xp/installer/*.exe
+          if-no-files-found: error
+
+  installer-vista:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - name: Build Windows Vista application
+        run: dotnet build windows-vista/source/MemCleanerLegacy/MemCleanerLegacy.csproj -c Release
+      - name: Install Inno Setup 6.2.2
+        shell: pwsh
+        run: choco install innosetup --version=6.2.2 --yes --no-progress --allow-downgrade
+      - name: Compile Windows Vista installer
+        shell: pwsh
+        run: |
+          $compiler = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6/ISCC.exe'
+          if (-not (Test-Path $compiler)) { throw 'Inno Setup 6.2.2 compiler was not found.' }
+          $version = (Get-Item $compiler).VersionInfo.FileVersion
+          if ($version -notmatch '^6\.2\.2(\.|$)') { throw "Unexpected Inno Setup version: $version" }
+          & $compiler 'windows-vista/source/installer/legacy-vista.iss'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: installer-vista
+          path: windows-vista/installer/*.exe
+          if-no-files-found: error
+
+  installers-modern:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - name: Build Windows 7 and 8.1 application
+        run: dotnet build windows-7-8.1/source/MemCleanerLegacy/MemCleanerLegacy.csproj -c Release
+      - name: Publish Windows 10 and 11 application
+        run: dotnet publish windows-10-11/source/src/MemCleaner/MemCleaner.csproj -c Release -o windows-10-11/source/publish
+      - name: Install Inno Setup 7.1.1
+        shell: pwsh
+        run: winget install --id JRSoftware.InnoSetup.7 --exact --version 7.1.1 --silent --accept-package-agreements --accept-source-agreements
+      - name: Compile Windows 7, 8.1, 10 and 11 installers
+        shell: pwsh
+        run: |
+          $compiler = Get-ChildItem -Path $env:ProgramFiles, ${env:ProgramFiles(x86)} -Filter ISCC.exe -File -Recurse -ErrorAction SilentlyContinue | Where-Object { $_.FullName -match 'Inno Setup 7' } | Select-Object -First 1 -ExpandProperty FullName
+          if (-not $compiler) { throw 'Inno Setup 7.1.1 compiler was not found.' }
+          $version = (Get-Item $compiler).VersionInfo.FileVersion
+          if ($version -notmatch '^7\.1\.1(\.|$)') { throw "Unexpected Inno Setup version: $version" }
+          & $compiler 'windows-7-8.1/source/installer/legacy-win7.iss'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $compiler 'windows-10-11/source/installer/memcleaner.iss'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: installers-modern
+          path: |
+            windows-7-8.1/installer/*.exe
+            windows-10-11/installer/*.exe
+          if-no-files-found: error
+
+  publish-release:
+    needs:
+      - installer-xp
+      - installer-vista
+      - installers-modern
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Collect installers and release notes
+        run: |
+          mkdir -p release
+          find artifacts -maxdepth 2 -name '*.exe' -exec cp {} release/ \;
+          ls -la release
+          python3 - <<'PY'
+          import os, pathlib, re
+
+          project = pathlib.Path('windows-10-11/source/src/MemCleaner/MemCleaner.csproj').read_text(encoding='utf-8')
+          version = re.search(r'<Version>([0-9.]+)</Version>', project).group(1)
+          readme = pathlib.Path('README.md').read_text(encoding='utf-8')
+
+          english = re.search(r'List of Changes in v[0-9.]+(.*?)\n### Supported builds', readme, re.S)
+          russian = re.search(r'Список изменений в v[0-9.]+:(.*?)\n### Поддерживаемые сборки', readme, re.S)
+
+          parts = []
+          if english:
+              parts.append('## What is new in v' + version + '\n' + english.group(1).strip())
+          if russian:
+              parts.append('## Что нового в v' + version + '\n' + russian.group(1).strip())
+          if not parts:
+              parts.append('See README.md for the list of changes.')
+
+          pathlib.Path('release-notes.md').write_text('\n\n'.join(parts) + '\n', encoding='utf-8')
+
+          with open(os.environ['GITHUB_ENV'], 'a', encoding='utf-8') as env:
+              env.write('RELEASE_TAG=v' + version + '\n')
+              env.write('RELEASE_TITLE=memcleaner v' + version + '\n')
+          PY
+      - name: Publish release with installers
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" release/*.exe --clobber
+            gh release edit "$RELEASE_TAG" --title "$RELEASE_TITLE" --notes-file release-notes.md
+          else
+            gh release create "$RELEASE_TAG" release/*.exe --title "$RELEASE_TITLE" --notes-file release-notes.md
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-notes
+          path: release-notes.md

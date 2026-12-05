@@ -1,6 +1,5 @@
 using System.Windows;
 using System.Windows.Media;
-using System.Windows.Media.Animation;
 
 namespace MemCleaner.Controls;
 
@@ -37,6 +36,10 @@ public sealed class RingGauge : FrameworkElement
     private Brush? _cachedTrack;
     private Brush? _cachedAccent;
     private Brush? _cachedAccentEnd;
+    private Geometry? _arcGeometry;
+    private Point _cachedCenter;
+    private double _cachedRadius = -1;
+    private double _cachedSweep = -1;
 
     public double Value
     {
@@ -77,13 +80,7 @@ public sealed class RingGauge : FrameworkElement
     private static void OnValueChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
     {
         var gauge = (RingGauge)d;
-        var target = Math.Clamp((double)e.NewValue, 0, 100);
-        var animation = new DoubleAnimation(target, TimeSpan.FromMilliseconds(560))
-        {
-            EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
-        };
-
-        gauge.BeginAnimation(AnimatedValueProperty, animation, HandoffBehavior.SnapshotAndReplace);
+        gauge.AnimatedValue = Math.Clamp((double)e.NewValue, 0, 100);
     }
 
     protected override void OnRender(DrawingContext context)
@@ -111,12 +108,18 @@ public sealed class RingGauge : FrameworkElement
             return;
         }
 
-        if (_glowPen is not null)
+        EnsureArcGeometry(center, radius, sweep);
+        if (_arcGeometry is null)
         {
-            context.DrawGeometry(null, _glowPen, ArcGeometry(center, radius, sweep));
+            return;
         }
 
-        context.DrawGeometry(null, _accentPen, ArcGeometry(center, radius, sweep));
+        if (_glowPen is not null)
+        {
+            context.DrawGeometry(null, _glowPen, _arcGeometry);
+        }
+
+        context.DrawGeometry(null, _accentPen, _arcGeometry);
     }
 
     private void EnsurePens(double thickness)
@@ -158,6 +161,22 @@ public sealed class RingGauge : FrameworkElement
             EndLineCap = PenLineCap.Round
         };
         _glowPen.Freeze();
+    }
+
+    private void EnsureArcGeometry(Point center, double radius, double sweep)
+    {
+        if (_arcGeometry is not null
+            && _cachedCenter == center
+            && Math.Abs(_cachedRadius - radius) < 0.01
+            && Math.Abs(_cachedSweep - sweep) < 0.01)
+        {
+            return;
+        }
+
+        _cachedCenter = center;
+        _cachedRadius = radius;
+        _cachedSweep = sweep;
+        _arcGeometry = ArcGeometry(center, radius, sweep);
     }
 
     private static Geometry ArcGeometry(Point center, double radius, double sweep)

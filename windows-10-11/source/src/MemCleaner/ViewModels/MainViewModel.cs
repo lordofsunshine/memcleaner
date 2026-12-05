@@ -1,6 +1,7 @@
 using System.Collections.ObjectModel;
 using System.Diagnostics;
 using System.Reflection;
+using System.Windows;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Threading;
@@ -23,6 +24,7 @@ public sealed class MainViewModel : ObservableObject
     private readonly HistoryService _historyService;
     private readonly AutoCleanService _autoClean;
     private readonly AutostartService _autostart;
+    private readonly UpdateService _updateService = new();
     private readonly List<double> _samples = new();
     private readonly List<CleanupRecord> _records = new();
     private readonly AnimatedChannel _percentChannel = new();
@@ -34,6 +36,11 @@ public sealed class MainViewModel : ObservableObject
     private readonly DispatcherTimer _animationTimer;
     private readonly DispatcherTimer _saveTimer;
     private readonly DispatcherTimer _statusTimer;
+    private readonly CancellationTokenSource _cleanupCancellation = new();
+    private readonly object _saveSync = new();
+    private Task<bool> _pendingSave = Task.FromResult(true);
+    private long _lastRefreshErrorTicks;
+    private bool _shutdownFlushed;
 
     private bool _isSettingsPage;
     private bool _isBusy;
@@ -52,16 +59,27 @@ public sealed class MainViewModel : ObservableObject
     private string _usedText = "0";
     private string _freeText = "0";
     private string _cachedText = "0";
+    private string _standbyText = "0";
+    private string _modifiedText = "0";
     private string _totalText = "0";
     private string _commitText = "0";
     private string _lastResult = string.Empty;
     private Brush _lastResultBrush = MutedBrush;
     private bool _hasLastResult;
+    private bool _isCheckingUpdates;
+    private bool _updateAvailable;
+    private bool _updateNoticeDismissed;
+    private string _updateVersion = string.Empty;
+    private string _updateUrl = UpdateService.ReleasesPage;
+    private string _updateStatusText = string.Empty;
+    private Brush _updateStatusBrush = MutedBrush;
 
     public MainViewModel(
         MemoryProbe probe,
         MemoryCleanerService cleaner,
         SettingsService settingsService,
+        AppSettings initialSettings,
+        IReadOnlyList<CleanupRecord> initialHistory,
         HistoryService historyService,
         AutoCleanService autoClean,
         AutostartService autostart)
@@ -73,7 +91,7 @@ public sealed class MainViewModel : ObservableObject
         _autoClean = autoClean;
         _autostart = autostart;
 
-        ActiveSettings = settingsService.Load();
+        ActiveSettings = initialSettings.Clone();
         Loc.Apply(Loc.ParseSetting(ActiveSettings.Language));
         _autoClean.Settings = ActiveSettings;
 
@@ -82,14 +100,24 @@ public sealed class MainViewModel : ObservableObject
         Settings.LanguageChanged += OnLanguageChanged;
 
         History = new ObservableCollection<HistoryRow>();
-        _records.AddRange(historyService.Load());
+        _records.AddRange(initialHistory);
         RebuildHistory();
 
         CleanCommand = new AsyncRelayCommand(() => RunCleanAsync(CleanupTrigger.Manual), () => !IsBusy);
         NavigateCommand = new RelayCommand(Navigate);
         ResetSettingsCommand = new RelayCommand(_ => Settings.ResetToDefaults());
+        CheckUpdatesCommand = new AsyncRelayCommand(() => CheckUpdatesAsync(true), () => !_isCheckingUpdates);
+        OpenUpdateCommand = new RelayCommand(_ => OpenUpdatePage());
+        DismissUpdateCommand = new RelayCommand(_ =>
+        {
+            _updateNoticeDismissed = true;
+            OnPropertyChanged(nameof(ShowUpdateNotice));
+        });
 
-        _timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1500) };
+        _timer = new DispatcherTimer
+        {
+            Interval = ActiveSettings.AutoCleanEnabled ? TimeSpan.FromSeconds(5) : TimeSpan.FromSeconds(10)
+        };
         _timer.Tick += (_, _) => Refresh();
         _timer.Start();
 
@@ -111,8 +139,8 @@ public sealed class MainViewModel : ObservableObject
         };
 
         Refresh();
-
-        _autostartApplied = ActiveSettings.StartWithWindows;
+        _ = ReconcileAutostartAsync();
+        _ = CheckUpdatesOnStartupAsync();
     }
 
     public event EventHandler? SettingsApplied;
@@ -126,6 +154,9 @@ public sealed class MainViewModel : ObservableObject
     public ICommand CleanCommand { get; }
     public ICommand NavigateCommand { get; }
     public ICommand ResetSettingsCommand { get; }
+    public ICommand CheckUpdatesCommand { get; }
+    public ICommand OpenUpdateCommand { get; }
+    public ICommand DismissUpdateCommand { get; }
 
     public bool IsOverviewPage => !_isSettingsPage;
 
@@ -198,7 +229,7 @@ public sealed class MainViewModel : ObservableObject
         private set => SetProperty(ref _usedText, value);
     }
 
-    public string FreeText
+    public string AvailableText
     {
         get => _freeText;
         private set => SetProperty(ref _freeText, value);
@@ -208,6 +239,18 @@ public sealed class MainViewModel : ObservableObject
     {
         get => _cachedText;
         private set => SetProperty(ref _cachedText, value);
+    }
+
+    public string StandbyText
+    {
+        get => _standbyText;
+        private set => SetProperty(ref _standbyText, value);
+    }
+
+    public string ModifiedText
+    {
+        get => _modifiedText;
+        private set => SetProperty(ref _modifiedText, value);
     }
 
     public string TotalText
@@ -242,28 +285,8 @@ public sealed class MainViewModel : ObservableObject
 
     public bool IsAutoEnabled
     {
-        get => ActiveSettings.AutoCleanEnabled;
-        set
-        {
-            if (ActiveSettings.AutoCleanEnabled == value)
-            {
-                return;
-            }
-
-            ActiveSettings.AutoCleanEnabled = value;
-
-            if (value && !ActiveSettings.UseInterval && !ActiveSettings.UseThreshold)
-            {
-                ActiveSettings.UseInterval = true;
-                ActiveSettings.IntervalMinutes = 30;
-            }
-
-            Settings.RefreshFromModel();
-            OnPropertyChanged();
-            OnPropertyChanged(nameof(AutoSummary));
-            _saveTimer.Stop();
-            PersistSettings();
-        }
+        get => Settings.AutoCleanEnabled;
+        set => Settings.AutoCleanEnabled = value;
     }
 
     public string AutoSummary
@@ -307,7 +330,7 @@ public sealed class MainViewModel : ObservableObject
             }
 
             var last = History[0];
-            return Loc.F("autoLast", last.Time, last.Freed);
+            return Loc.F("autoLast", last.Time, last.AvailableIncrease);
         }
     }
 
@@ -322,6 +345,18 @@ public sealed class MainViewModel : ObservableObject
     public bool MinimizeToTray => ActiveSettings.MinimizeToTray;
 
     public string VersionText => BuildVersionText();
+
+    public string InstalledVersionText => Loc.F("versionLabel", UpdateService.CurrentVersionText);
+
+    public bool ShowUpdateNotice => _updateAvailable && !_updateNoticeDismissed;
+
+    public string UpdateMessage => Loc.F("updateAvailable", _updateVersion);
+
+    public string UpdateStatusText => _updateStatusText;
+
+    public Brush UpdateStatusBrush => _updateStatusBrush;
+
+    public bool HasUpdateStatus => _updateStatusText.Length > 0;
 
     public void Navigate(object? parameter)
     {
@@ -344,6 +379,9 @@ public sealed class MainViewModel : ObservableObject
         }
 
         _uiVisible = visible;
+        _timer.Interval = visible
+            ? TimeSpan.FromMilliseconds(1500)
+            : ActiveSettings.AutoCleanEnabled ? TimeSpan.FromSeconds(5) : TimeSpan.FromSeconds(10);
 
         if (visible)
         {
@@ -366,9 +404,12 @@ public sealed class MainViewModel : ObservableObject
         {
             await RunCleanCoreAsync(trigger);
         }
+        catch (OperationCanceledException)
+        {
+        }
         catch (Exception error)
         {
-            LogService.Error("Cleanup command failed", error);
+            LogService.Error("Cleanup command failed.", error);
             IsBusy = false;
             _autoClean.IsBusy = false;
         }
@@ -378,6 +419,14 @@ public sealed class MainViewModel : ObservableObject
     {
         if (IsBusy)
         {
+            return;
+        }
+
+        if (ActiveSettings.Areas == CleanupArea.None)
+        {
+            LastResultBrush = WarningBrush;
+            HasLastResult = true;
+            LastResult = Loc.T("validationAreas");
             return;
         }
 
@@ -392,22 +441,26 @@ public sealed class MainViewModel : ObservableObject
 
         try
         {
-            result = await _cleaner.CleanAsync(ActiveSettings.Areas, ActiveSettings.ExcludedProcesses);
+            result = await _cleaner.CleanAsync(ActiveSettings.Areas, ActiveSettings.ExcludedProcesses, _cleanupCancellation.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            return;
         }
         catch (Exception error)
         {
             failure = error;
-            LogService.Error("Очистка памяти завершилась ошибкой", error);
+            LogService.Error("Memory cleanup failed.", error);
         }
         finally
         {
-            _autoClean.NotifyCleaned();
             IsBusy = false;
             _autoClean.IsBusy = false;
         }
 
         if (failure is not null)
         {
+            _autoClean.NotifyFailed();
             LastResultBrush = WarningBrush;
             LastResult = Loc.F("resultFailed", failure.Message);
             return;
@@ -418,14 +471,32 @@ public sealed class MainViewModel : ObservableObject
             return;
         }
 
-        var meaningful = result.FreedBytes >= 1024 * 1024;
+        if (result.Succeeded
+            && result.CompletedAreas > 0
+            && result.AvailableIncreaseBytes >= CleanupThresholds.HistoryBytes)
+        {
+            _autoClean.NotifyCleaned();
+        }
+        else if (!result.Cancelled)
+        {
+            _autoClean.NotifyFailed();
+        }
+
+        if (result.Cancelled)
+        {
+            LastResultBrush = MutedBrush;
+            LastResult = Loc.T("resultCancelled");
+            return;
+        }
+
+        var meaningful = result.AvailableIncreaseBytes >= CleanupThresholds.HistoryBytes;
 
         if (result.Errors.Count > 0)
         {
             LastResultBrush = WarningBrush;
             var prefix = meaningful
-                ? Loc.F("resultPartial", Humanize.Bytes(result.FreedBytes))
-                : Loc.T("resultPartialNoFreed");
+                ? Loc.F("resultPartial", Humanize.Bytes(result.AvailableIncreaseBytes))
+                : Loc.T("resultPartialNoIncrease");
             var rest = result.Errors.Count > 1 ? Loc.F("resultPartialMore", result.Errors.Count - 1) : string.Empty;
             LastResult = prefix + result.Errors[0] + "." + rest;
         }
@@ -437,7 +508,7 @@ public sealed class MainViewModel : ObservableObject
         else
         {
             LastResultBrush = AccentBrush;
-            LastResult = Loc.F("resultFreed", Humanize.Bytes(result.FreedBytes), Humanize.Seconds(result.Duration.TotalSeconds));
+            LastResult = Loc.F("resultAvailableIncrease", Humanize.Bytes(result.AvailableIncreaseBytes), Humanize.Seconds(result.Duration.TotalSeconds));
         }
 
         if (meaningful)
@@ -445,29 +516,41 @@ public sealed class MainViewModel : ObservableObject
             var record = new CleanupRecord
             {
                 Timestamp = DateTime.Now,
-                FreedBytes = result.FreedBytes,
+                AvailableIncreaseBytes = result.AvailableIncreaseBytes,
                 DurationSeconds = result.Duration.TotalSeconds,
                 Trigger = trigger
             };
 
-            _historyService.Append(record);
-            _records.Insert(0, record);
+            var historySaved = await Task.Run(() => _historyService.Append(record));
+            if (!historySaved)
+            {
+                LogService.Warn("The cleanup record could not be saved to disk.");
+                LastResultBrush = WarningBrush;
+                LastResult += Loc.T("historySaveFailed");
+            }
+            else
+            {
+                _records.Insert(0, record);
+            }
 
-            while (_records.Count > 40)
+            while (_records.Count > HistoryService.Limit)
             {
                 _records.RemoveAt(_records.Count - 1);
             }
 
-            RebuildHistory();
-            OnPropertyChanged(nameof(HasHistory));
-            OnPropertyChanged(nameof(AutoDetails));
+            if (historySaved)
+            {
+                RebuildHistory();
+                OnPropertyChanged(nameof(HasHistory));
+                OnPropertyChanged(nameof(AutoDetails));
+            }
         }
 
         if (trigger != CleanupTrigger.Manual
             && ActiveSettings.NotifyOnClean
-            && result.FreedBytes >= 32UL * 1024 * 1024)
+            && result.AvailableIncreaseBytes >= CleanupThresholds.NotificationBytes)
         {
-            NotificationRequested?.Invoke(this, Loc.F("notifyFreed", Humanize.Bytes(result.FreedBytes)));
+            NotificationRequested?.Invoke(this, Loc.F("notifyAvailableIncrease", Humanize.Bytes(result.AvailableIncreaseBytes)));
         }
 
         Refresh();
@@ -477,6 +560,7 @@ public sealed class MainViewModel : ObservableObject
     {
         OnPropertyChanged(nameof(IsAutoEnabled));
         OnPropertyChanged(nameof(AutoSummary));
+        _timer.Interval = _uiVisible ? TimeSpan.FromMilliseconds(1500) : ActiveSettings.AutoCleanEnabled ? TimeSpan.FromSeconds(5) : TimeSpan.FromSeconds(10);
         OnPropertyChanged(nameof(AreasText));
         OnPropertyChanged(nameof(AreasLine));
         OnPropertyChanged(nameof(MinimizeToTray));
@@ -491,6 +575,9 @@ public sealed class MainViewModel : ObservableObject
         ApplyAnimatedTexts();
         Settings.RefreshFromModel();
         OnPropertyChanged(nameof(VersionText));
+        OnPropertyChanged(nameof(InstalledVersionText));
+        OnPropertyChanged(nameof(UpdateMessage));
+        SetUpdateStatus(string.Empty, MutedBrush);
         OnPropertyChanged(string.Empty);
 
         if (ShowStatus && SaveStatusText.Length > 0)
@@ -503,37 +590,117 @@ public sealed class MainViewModel : ObservableObject
 
     private void PersistSettings()
     {
-        _lastSaveSucceeded = _settingsService.Save(ActiveSettings);
-
-        if (_lastSaveSucceeded)
+        var snapshot = ActiveSettings.Clone();
+        lock (_saveSync)
         {
-            SaveStatusText = Loc.T("savedStatus");
-            SaveStatusBrush = AccentBrush;
-            SettingsApplied?.Invoke(this, EventArgs.Empty);
-
-            if (_autostartApplied != ActiveSettings.StartWithWindows)
-            {
-                _autostartApplied = ActiveSettings.StartWithWindows;
-                _ = ApplyAutostartAsync();
-            }
+            _pendingSave = _pendingSave.ContinueWith(
+                _ => Task.Run(() => _settingsService.Save(snapshot)),
+                CancellationToken.None,
+                TaskContinuationOptions.None,
+                TaskScheduler.Default).Unwrap();
+            _ = UpdateSaveStatusAsync(_pendingSave, snapshot);
         }
-        else
-        {
-            SaveStatusText = Loc.T("saveFailedStatus");
-            SaveStatusBrush = WarningBrush;
-        }
-
-        ShowStatus = true;
-        _statusTimer.Stop();
-        _statusTimer.Start();
     }
 
-    private async Task ApplyAutostartAsync()
+    private async Task UpdateSaveStatusAsync(Task<bool> pendingSave, AppSettings snapshot)
+    {
+        var success = false;
+        try
+        {
+            success = await pendingSave.ConfigureAwait(false);
+        }
+        catch (Exception error)
+        {
+            LogService.Error("Settings persistence failed.", error);
+        }
+
+        var dispatcher = Application.Current?.Dispatcher;
+        if (dispatcher is null || dispatcher.HasShutdownStarted)
+        {
+            return;
+        }
+
+        await dispatcher.InvokeAsync(() =>
+        {
+            _lastSaveSucceeded = success;
+            if (success)
+            {
+                SaveStatusText = Loc.T("savedStatus");
+                SaveStatusBrush = AccentBrush;
+                SettingsApplied?.Invoke(this, EventArgs.Empty);
+
+                if (_autostartApplied != snapshot.StartWithWindows)
+                {
+                    _ = ApplyAutostartAsync(snapshot.StartWithWindows);
+                }
+            }
+            else
+            {
+                SaveStatusText = Loc.T("saveFailedStatus");
+                SaveStatusBrush = WarningBrush;
+            }
+
+            ShowStatus = true;
+            _statusTimer.Stop();
+            _statusTimer.Start();
+        });
+    }
+
+    public void FlushPendingSettings()
+    {
+        if (_shutdownFlushed)
+        {
+            return;
+        }
+
+        _shutdownFlushed = true;
+        _saveTimer.Stop();
+        _statusTimer.Stop();
+        _animationTimer.Stop();
+        _timer.Stop();
+
+        try
+        {
+            Task<bool> pending;
+            lock (_saveSync)
+            {
+                pending = _pendingSave;
+            }
+            pending.GetAwaiter().GetResult();
+        }
+        catch (Exception error)
+        {
+            LogService.Error("A pending settings save failed during shutdown.", error);
+        }
+
+        _lastSaveSucceeded = _settingsService.Save(ActiveSettings);
+        if (!_lastSaveSucceeded)
+        {
+            LogService.Warn("The final settings save failed during shutdown.");
+        }
+        _cleanupCancellation.Cancel();
+    }
+
+    private async Task ReconcileAutostartAsync()
     {
         var result = await _autostart.ApplyAsync(ActiveSettings.StartWithWindows, Environment.ProcessPath);
+        _autostartApplied = ActiveSettings.StartWithWindows && result.Success;
+        if (!result.Success)
+        {
+            Settings.SetAutostartMessage(result.Message);
+            SaveStatusText = result.Message;
+            SaveStatusBrush = WarningBrush;
+            ShowStatus = true;
+        }
+    }
+
+    private async Task ApplyAutostartAsync(bool enabled)
+    {
+        var result = await _autostart.ApplyAsync(enabled, Environment.ProcessPath);
 
         if (result.Success)
         {
+            _autostartApplied = enabled;
             Settings.SetAutostartMessage(string.Empty);
             return;
         }
@@ -569,14 +736,23 @@ public sealed class MainViewModel : ObservableObject
                 _ = RunCleanAsync(trigger.Value);
             }
 
+            _samples.Add(snapshot.UsedPercent);
+            if (_samples.Count > 60)
+            {
+                _samples.RemoveAt(0);
+            }
+
             if (!_uiVisible)
             {
                 return;
             }
 
+            Samples = _samples.ToArray();
             UsedPercent = snapshot.UsedPercent;
             TotalText = Humanize.Bytes(snapshot.TotalBytes);
             _commitLimit = snapshot.CommitLimitBytes;
+            StandbyText = Humanize.Bytes(snapshot.StandbyBytes);
+            ModifiedText = Humanize.Bytes(snapshot.ModifiedBytes);
 
             if (!_channelsReady)
             {
@@ -599,18 +775,15 @@ public sealed class MainViewModel : ObservableObject
                 _animationTimer.Start();
             }
 
-            _samples.Add(snapshot.UsedPercent);
-
-            if (_samples.Count > 60)
-            {
-                _samples.RemoveAt(0);
-            }
-
-            Samples = _samples.ToArray();
         }
         catch (Exception error)
         {
-            LogService.Error("Не удалось обновить состояние памяти", error);
+            var now = Environment.TickCount64;
+            if (now - Interlocked.Read(ref _lastRefreshErrorTicks) > 30000)
+            {
+                Interlocked.Exchange(ref _lastRefreshErrorTicks, now);
+                LogService.Error("Could not refresh memory statistics.", error);
+            }
         }
     }
 
@@ -637,7 +810,7 @@ public sealed class MainViewModel : ObservableObject
     {
         UsedPercentText = Humanize.Percent(_percentChannel.Value);
         UsedText = Humanize.Bytes(_usedChannel.Value);
-        FreeText = Humanize.Bytes(_freeChannel.Value);
+        AvailableText = Humanize.Bytes(_freeChannel.Value);
         CachedText = Humanize.Bytes(_cachedChannel.Value);
         CommitText = Humanize.Bytes(_commitChannel.Value) + " " + Humanize.TotalOf(Humanize.Bytes(_commitLimit));
     }
@@ -646,10 +819,115 @@ public sealed class MainViewModel : ObservableObject
     {
         History.Clear();
 
-        foreach (var record in _records.Take(6))
+        foreach (var record in _records.Take(HistoryService.Limit))
         {
             History.Add(new HistoryRow(record));
         }
+    }
+
+    private async Task CheckUpdatesOnStartupAsync()
+    {
+        try
+        {
+            await Task.Delay(TimeSpan.FromSeconds(4), _cleanupCancellation.Token).ConfigureAwait(true);
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+
+        await CheckUpdatesAsync(false);
+    }
+
+    private async Task CheckUpdatesAsync(bool manual)
+    {
+        if (_isCheckingUpdates)
+        {
+            return;
+        }
+
+        _isCheckingUpdates = true;
+
+        if (manual)
+        {
+            SetUpdateStatus(Loc.T("updateChecking"), MutedBrush);
+        }
+
+        try
+        {
+            var result = await _updateService.CheckAsync(_cleanupCancellation.Token);
+
+            switch (result.Status)
+            {
+                case UpdateCheckStatus.Available:
+                    _updateAvailable = true;
+                    _updateVersion = result.Version;
+                    _updateUrl = string.IsNullOrWhiteSpace(result.Url) ? UpdateService.ReleasesPage : result.Url;
+                    _updateNoticeDismissed = false;
+                    OnPropertyChanged(nameof(UpdateMessage));
+                    OnPropertyChanged(nameof(ShowUpdateNotice));
+                    if (manual)
+                    {
+                        SetUpdateStatus(Loc.F("updateNew", result.Version), AccentBrush);
+                    }
+                    break;
+
+                case UpdateCheckStatus.UpToDate:
+                    _updateAvailable = false;
+                    _updateNoticeDismissed = false;
+                    OnPropertyChanged(nameof(ShowUpdateNotice));
+                    if (manual)
+                    {
+                        SetUpdateStatus(Loc.T("updateUpToDate"), AccentBrush);
+                    }
+                    break;
+
+                default:
+                    if (manual)
+                    {
+                        SetUpdateStatus(Loc.T("updateFailed"), WarningBrush);
+                    }
+                    break;
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception error)
+        {
+            LogService.Error("The update check failed unexpectedly.", error);
+            if (manual)
+            {
+                SetUpdateStatus(Loc.T("updateFailed"), WarningBrush);
+            }
+        }
+        finally
+        {
+            _isCheckingUpdates = false;
+            CommandManager.InvalidateRequerySuggested();
+        }
+    }
+
+    private void OpenUpdatePage()
+    {
+        try
+        {
+            Process.Start(new ProcessStartInfo(_updateUrl) { UseShellExecute = true });
+        }
+        catch (Exception error) when (error is System.ComponentModel.Win32Exception or InvalidOperationException)
+        {
+            LogService.Warn("The release page could not be opened: " + error.Message);
+            SetUpdateStatus(Loc.T("updateOpenFailed"), WarningBrush);
+        }
+    }
+
+    private void SetUpdateStatus(string text, Brush brush)
+    {
+        _updateStatusText = text ?? string.Empty;
+        _updateStatusBrush = brush;
+        OnPropertyChanged(nameof(UpdateStatusText));
+        OnPropertyChanged(nameof(UpdateStatusBrush));
+        OnPropertyChanged(nameof(HasUpdateStatus));
     }
 
     private static string BuildVersionText()

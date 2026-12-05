@@ -9,11 +9,7 @@ namespace MemCleaner.Localization;
 
 public sealed class Loc : INotifyPropertyChanged
 {
-    private static readonly string[] CisLanguages =
-    {
-        "ru", "uk", "be", "kk", "ky", "uz", "tg", "tk", "mo",
-        "tt", "ba", "cv", "ce", "os", "ab", "av", "kbd", "sah"
-    };
+    private static readonly string[] CisLanguages = { "ru" };
 
     private readonly Dictionary<string, string> _english;
     private readonly Dictionary<string, string> _russian;
@@ -92,7 +88,7 @@ public sealed class Loc : INotifyPropertyChanged
 
             if (stream is null)
             {
-                LogService.Warn("Файл локализации не найден: " + name);
+                LogService.Warn("Localization file was not found: " + name);
                 return new Dictionary<string, string>(StringComparer.Ordinal);
             }
 
@@ -105,7 +101,7 @@ public sealed class Loc : INotifyPropertyChanged
         }
         catch (Exception error)
         {
-            LogService.Error("Не удалось загрузить файл локализации " + language, error);
+            LogService.Error("Could not load localization file " + language, error);
             return new Dictionary<string, string>(StringComparer.Ordinal);
         }
     }

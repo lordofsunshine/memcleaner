@@ -5,7 +5,7 @@ namespace MemCleaner.Interop;
 internal static class NativeMethods
 {
     internal const uint ProcessSetQuota = 0x0100;
-    internal const uint ProcessQueryLimitedInformation = 0x1000;
+    internal const uint ProcessQueryInformation = 0x0400;
     internal const uint TokenAdjustPrivileges = 0x0020;
     internal const uint TokenQuery = 0x0008;
     internal const uint SePrivilegeEnabled = 0x00000002;
@@ -21,6 +21,22 @@ internal static class NativeMethods
     [DllImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     internal static extern bool GlobalMemoryStatusEx(ref MemoryStatusEx buffer);
+
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+    internal static extern IntPtr GetModuleHandle(string moduleName);
+
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [DllImport("kernel32.dll", CharSet = CharSet.Ansi)]
+    internal static extern IntPtr GetProcAddress(IntPtr module, string procedureName);
+
+    internal static bool HasMemoryListApi()
+    {
+        var module = GetModuleHandle("ntdll.dll");
+        return module != IntPtr.Zero
+            && GetProcAddress(module, "NtQuerySystemInformation") != IntPtr.Zero
+            && GetProcAddress(module, "NtSetSystemInformation") != IntPtr.Zero;
+    }
 
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     [DllImport("psapi.dll", SetLastError = true)]
@@ -48,6 +64,14 @@ internal static class NativeMethods
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     [DllImport("ntdll.dll")]
     internal static extern int NtSetSystemInformation(int infoClass, IntPtr info, int length);
+
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [DllImport("ntdll.dll")]
+    internal static extern int NtQuerySystemInformation(int infoClass, IntPtr info, int length, out int returnLength);
+
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [DllImport("kernel32.dll")]
+    internal static extern void SetLastError(uint error);
 
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     [DllImport("kernel32.dll", SetLastError = true)]

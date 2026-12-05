@@ -1,9 +1,8 @@
-using System.ComponentModel;
-using System.Diagnostics;
-using System.Globalization;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Security;
 using System.Security.AccessControl;
+using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text;
 using MemCleaner.Localization;
@@ -14,449 +13,419 @@ public sealed record AutostartResult(bool Success, string Message);
 
 public sealed class AutostartService
 {
-    private const string TaskArguments = "--tray";
-
+    private const int TaskCreateOrUpdate = 6;
+    private const int TaskLogonInteractiveToken = 3;
+    private const int TaskEnumerateHidden = 1;
+    private const string TaskOwnershipMarker = "MemCleaner.ManagedStartupTask|";
+    private const int GenericWriteBits = 0x50000000;
     private static readonly SemaphoreSlim Gate = new(1, 1);
-    private static readonly string SchtasksPath = Path.Combine(Environment.SystemDirectory, "schtasks.exe");
-
-    private string _lastAppliedPath = string.Empty;
-    private bool _lastApplied;
 
     public string TaskName { get; } = BuildTaskName();
 
     public async Task<AutostartResult> ApplyAsync(bool enabled, string? executablePath)
     {
-        return await Task.Run(async () =>
+        await Gate.WaitAsync().ConfigureAwait(false);
+        try
         {
-            await Gate.WaitAsync().ConfigureAwait(false);
-
-            try
-            {
-                return Apply(enabled, executablePath);
-            }
-            finally
-            {
-                Gate.Release();
-            }
-        }).ConfigureAwait(false);
+            return await Task.Run(() => Apply(enabled, executablePath)).ConfigureAwait(false);
+        }
+        finally
+        {
+            Gate.Release();
+        }
     }
 
-    public async Task<bool> IsEnabledAsync()
+    public static bool RemoveAllOwnedTasks()
     {
-        return await Task.Run(() => Run("/Query /TN \"" + TaskName + "\"").Code == 0).ConfigureAwait(false);
+        object? service = null;
+        object? folder = null;
+        object? tasks = null;
+        try
+        {
+            service = CreateTaskService();
+            dynamic scheduler = service;
+            scheduler.Connect();
+            folder = scheduler.GetFolder("\\");
+            dynamic taskFolder = folder;
+            tasks = taskFolder.GetTasks(TaskEnumerateHidden);
+            dynamic collection = tasks;
+            var names = new List<string>();
+            for (var index = 1; index <= (int)collection.Count; index++)
+            {
+                object task = collection.Item(index);
+                try
+                {
+                    dynamic scheduledTask = task;
+                    var name = (string)scheduledTask.Name;
+                    if (name.StartsWith("memcleaner-", StringComparison.OrdinalIgnoreCase)
+                        && IsOwnedTask(task))
+                    {
+                        names.Add(name);
+                    }
+                }
+                finally
+                {
+                    ReleaseCom(task);
+                }
+            }
+
+            foreach (var name in names)
+            {
+                taskFolder.DeleteTask(name, 0);
+            }
+
+            return true;
+        }
+        catch (Exception error) when (error is not OutOfMemoryException and not StackOverflowException and not AccessViolationException)
+        {
+            LogService.Error("Could not remove scheduled tasks during uninstall.", error);
+            return false;
+        }
+        finally
+        {
+            ReleaseCom(tasks);
+            ReleaseCom(folder);
+            ReleaseCom(service);
+        }
     }
 
     private AutostartResult Apply(bool enabled, string? executablePath)
     {
-        if (!enabled)
+        object? service = null;
+        object? folder = null;
+        try
         {
-            if (!IsTaskPresent())
+            service = CreateTaskService();
+            dynamic scheduler = service;
+            scheduler.Connect();
+            folder = scheduler.GetFolder("\\");
+            dynamic taskFolder = folder;
+
+            if (!enabled)
             {
-                _lastApplied = false;
-                _lastAppliedPath = string.Empty;
+                DeleteOwnedTask(taskFolder, TaskName);
+                DeleteOwnedTask(taskFolder, BuildLegacyTaskName());
+                LogService.Info("The scheduled startup task was removed.");
                 return new AutostartResult(true, string.Empty);
             }
 
-            var delete = Run("/Delete /TN \"" + TaskName + "\" /F");
-
-            if (delete.Code != 0)
+            if (string.IsNullOrWhiteSpace(executablePath))
             {
-                LogService.Warn("Autostart task delete failed: " + delete.Output);
-                return new AutostartResult(false, Loc.T("autostartDeleteFailed"));
+                return new AutostartResult(false, Loc.T("autostartNoPath"));
             }
 
-            _lastApplied = false;
-            _lastAppliedPath = string.Empty;
-            return new AutostartResult(true, string.Empty);
-        }
-
-        if (string.IsNullOrWhiteSpace(executablePath))
-        {
-            return new AutostartResult(false, Loc.T("autostartNoPath"));
-        }
-
-        string path;
-
-        try
-        {
-            path = Path.GetFullPath(executablePath);
-        }
-        catch (Exception)
-        {
-            return new AutostartResult(false, Loc.T("autostartBadPath"));
-        }
-
-        if (!File.Exists(path) || !IsTrustedLocation(path))
-        {
-            LogService.Warn("Autostart rejected for path " + path);
-            return new AutostartResult(false, Loc.T("autostartRejected"));
-        }
-
-        if (_lastApplied
-            && string.Equals(_lastAppliedPath, path, StringComparison.OrdinalIgnoreCase)
-            && IsTaskPresent())
-        {
-            return new AutostartResult(true, string.Empty);
-        }
-
-        string? directory;
-
-        try
-        {
-            directory = PrepareDirectory();
-        }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException or SecurityException)
-        {
-            LogService.Error("Autostart directory preparation failed", error);
-            return new AutostartResult(false, Loc.T("autostartPrepareFailed"));
-        }
-
-        if (directory is null)
-        {
-            return new AutostartResult(false, Loc.T("autostartPrepareFailed"));
-        }
-
-        var file = Path.Combine(directory, "task-" + Guid.NewGuid().ToString("N") + ".xml");
-
-        try
-        {
-            using (var stream = new FileStream(file, FileMode.Create, FileAccess.Write, FileShare.None))
-            using (var writer = new StreamWriter(stream, new UnicodeEncoding(false, true)))
+            string path;
+            try
             {
-                writer.Write(BuildTaskXml(path));
+                path = Path.GetFullPath(executablePath);
+            }
+            catch (Exception error) when (error is ArgumentException or NotSupportedException or PathTooLongException)
+            {
+                return new AutostartResult(false, Loc.T("autostartBadPath"));
             }
 
-            var create = Run("/Create /TN \"" + TaskName + "\" /XML \"" + file + "\" /F");
-
-            if (create.Code != 0)
+            if (!File.Exists(path) || !IsTrustedLocation(path))
             {
-                LogService.Warn("Autostart task creation failed: " + create.Output);
-                return new AutostartResult(false, Loc.T("autostartCreateFailed"));
+                LogService.Warn("Startup registration was rejected for an untrusted executable path.");
+                return new AutostartResult(false, Loc.T("autostartRejected"));
             }
 
-            _lastApplied = true;
-            _lastAppliedPath = path;
-            LogService.Info("Autostart task created for " + path);
+            using var identity = WindowsIdentity.GetCurrent();
+            var sid = identity.User?.Value;
+            var userName = identity.Name;
+            if (string.IsNullOrWhiteSpace(sid) || string.IsNullOrWhiteSpace(userName))
+            {
+                return new AutostartResult(false, Loc.T("autostartBadPath"));
+            }
+
+            object registeredTask = taskFolder.RegisterTask(
+                TaskName,
+                BuildTaskXml(path, userName),
+                TaskCreateOrUpdate,
+                userName,
+                null,
+                TaskLogonInteractiveToken,
+                null);
+            ReleaseCom(registeredTask);
+            DeleteOwnedTask(taskFolder, BuildLegacyTaskName());
+            LogService.Info("The scheduled startup task was registered.");
             return new AutostartResult(true, string.Empty);
         }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException or SecurityException)
+        catch (Exception error) when (error is not OutOfMemoryException and not StackOverflowException and not AccessViolationException)
         {
-            LogService.Error("Autostart task file preparation failed", error);
-            return new AutostartResult(false, Loc.T("autostartPrepareFailed"));
+            LogService.Error("Could not update the scheduled startup task.", error);
+            return new AutostartResult(false, enabled ? Loc.T("autostartCreateFailed") : Loc.T("autostartDeleteFailed"));
         }
         finally
         {
-            try
-            {
-                File.Delete(file);
-            }
-            catch (Exception)
-            {
-            }
+            ReleaseCom(folder);
+            ReleaseCom(service);
         }
     }
 
-    private bool IsTaskPresent() => Run("/Query /TN \"" + TaskName + "\"").Code == 0;
-
-    private static string? PrepareDirectory()
+    private static void DeleteOwnedTask(dynamic folder, string name)
     {
-        var directory = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
-            "memcleaner",
-            "tasks");
-
-        var security = BuildDirectorySecurity();
-        DirectoryInfo info;
-
-        if (Directory.Exists(directory))
+        object? task;
+        if (!TryGetTask(folder, name, out task))
         {
-            info = new DirectoryInfo(directory);
-
-            if ((info.Attributes & FileAttributes.ReparsePoint) != 0)
-            {
-                LogService.Warn("Autostart directory is a reparse point, refusing to use it.");
-                return null;
-            }
-
-            if (!HasTrustedOwner(info))
-            {
-                LogService.Warn("Autostart directory owner is not an administrator.");
-                return null;
-            }
-
-            info.SetAccessControl(security);
-        }
-        else
-        {
-            info = new DirectoryInfo(directory);
-            info.Create(security);
-
-            if (!HasTrustedOwner(info))
-            {
-                LogService.Warn("Autostart directory owner is not an administrator.");
-                return null;
-            }
+            return;
         }
 
-        foreach (var stale in info.GetFiles("task-*.xml"))
+        try
         {
-            try
+            if (IsOwnedTask(task!))
             {
-                stale.Delete();
-            }
-            catch (Exception)
-            {
+                folder.DeleteTask(name, 0);
             }
         }
-
-        return directory;
+        finally
+        {
+            ReleaseCom(task);
+        }
     }
 
-    private static DirectorySecurity BuildDirectorySecurity()
+    private static bool IsOwnedTask(object task)
     {
-        var security = new DirectorySecurity();
-        security.SetAccessRuleProtection(true, false);
-
-        var administrators = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
-        var system = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
-        var inheritance = InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit;
-
-        security.AddAccessRule(new FileSystemAccessRule(
-            administrators,
-            FileSystemRights.FullControl,
-            inheritance,
-            PropagationFlags.None,
-            AccessControlType.Allow));
-
-        security.AddAccessRule(new FileSystemAccessRule(
-            system,
-            FileSystemRights.FullControl,
-            inheritance,
-            PropagationFlags.None,
-            AccessControlType.Allow));
-
-        return security;
+        object? definition = null;
+        object? registrationInfo = null;
+        try
+        {
+            dynamic scheduledTask = task;
+            definition = scheduledTask.Definition;
+            dynamic taskDefinition = definition;
+            registrationInfo = taskDefinition.RegistrationInfo;
+            dynamic registration = registrationInfo;
+            var uri = (string?)registration.URI;
+            if (string.Equals(uri, TaskOwnershipMarker.TrimEnd('|'), StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+            return IsOwnedTaskDescription((string?)registration.Description);
+        }
+        finally
+        {
+            ReleaseCom(registrationInfo);
+            ReleaseCom(definition);
+        }
     }
 
-    private static bool HasTrustedOwner(DirectoryInfo info)
+    private static bool IsOwnedTaskDescription(string? description)
+    {
+        return description?.StartsWith(TaskOwnershipMarker, StringComparison.OrdinalIgnoreCase) == true
+            || string.Equals(description, "memcleaner starts with Windows and watches memory in the background", StringComparison.Ordinal)
+            || string.Equals(description, "memcleaner запускается вместе с Windows и следит за памятью в фоне", StringComparison.Ordinal);
+    }
+
+    private static bool TryGetTask(dynamic folder, string name, out object? task)
     {
         try
         {
-            var owner = info.GetAccessControl().GetOwner(typeof(SecurityIdentifier)) as SecurityIdentifier;
-
-            if (owner is null)
-            {
-                return false;
-            }
-
-            return owner.IsWellKnown(WellKnownSidType.BuiltinAdministratorsSid)
-                   || owner.IsWellKnown(WellKnownSidType.LocalSystemSid)
-                   || owner.IsWellKnown(WellKnownSidType.NTAuthoritySid);
+            task = folder.GetTask(name);
+            return true;
         }
-        catch (Exception)
+        catch (COMException error) when (IsTaskNotFound(error.HResult))
         {
+            task = null;
             return false;
+        }
+    }
+
+    private static bool IsTaskNotFound(int hresult)
+        => hresult == unchecked((int)0x80070002)
+           || hresult == unchecked((int)0x80070003)
+           || hresult == unchecked((int)0x8004130F);
+
+    private static object CreateTaskService()
+    {
+        var type = Type.GetTypeFromProgID("Schedule.Service", true)
+            ?? throw new COMException("Task Scheduler COM service is unavailable.");
+        return Activator.CreateInstance(type)
+            ?? throw new COMException("Task Scheduler COM service could not be created.");
+    }
+
+    private static void ReleaseCom(object? value)
+    {
+        if (value is not null && Marshal.IsComObject(value))
+        {
+            try
+            {
+                Marshal.FinalReleaseComObject(value);
+            }
+            catch (InvalidComObjectException)
+            {
+            }
         }
     }
 
     private static string BuildTaskName()
     {
-        var account = WindowsIdentity.GetCurrent().Name;
-        var slash = account.LastIndexOf('\\');
-        var user = slash >= 0 ? account[(slash + 1)..] : account;
-        var sanitized = new string(user.Where(char.IsLetterOrDigit).ToArray());
-
-        if (sanitized.Length == 0)
+        var sid = WindowsIdentity.GetCurrent().User?.Value;
+        if (string.IsNullOrWhiteSpace(sid))
         {
-            sanitized = "user";
+            throw new InvalidOperationException("The current Windows user SID is unavailable.");
         }
-
-        if (sanitized.Length > 48)
-        {
-            sanitized = sanitized[..48];
-        }
-
-        return "memcleaner-" + sanitized.ToLowerInvariant();
+        var bytes = SHA256.HashData(Encoding.UTF8.GetBytes(sid));
+        return "memcleaner-" + Convert.ToHexString(bytes.AsSpan(0, 10)).ToLowerInvariant();
     }
 
-    private static string BuildTaskXml(string executablePath)
+    private static string BuildLegacyTaskName()
     {
-        var user = SecurityElement.Escape(WindowsIdentity.GetCurrent().Name) ?? string.Empty;
+        var builder = new StringBuilder();
+        foreach (var character in Environment.UserName.ToLowerInvariant())
+        {
+            if (char.IsLetterOrDigit(character))
+            {
+                builder.Append(character);
+            }
+        }
+        return "memcleaner-" + builder;
+    }
+
+    private static string BuildTaskXml(string executablePath, string userName)
+    {
+        var user = SecurityElement.Escape(userName) ?? string.Empty;
         var command = SecurityElement.Escape(executablePath) ?? string.Empty;
         var directory = SecurityElement.Escape(Path.GetDirectoryName(executablePath)) ?? string.Empty;
+        var uri = SecurityElement.Escape(TaskOwnershipMarker.TrimEnd('|')) ?? string.Empty;
         var description = SecurityElement.Escape(Loc.T("autostartTaskDescription")) ?? string.Empty;
-
-        return $@"<?xml version=""1.0"" encoding=""UTF-16""?>
-<Task version=""1.4"" xmlns=""http://schemas.microsoft.com/windows/2004/02/mit/task"">
-  <RegistrationInfo>
-    <Description>{description}</Description>
-  </RegistrationInfo>
-  <Triggers>
-    <LogonTrigger>
-      <Enabled>true</Enabled>
-      <UserId>{user}</UserId>
-    </LogonTrigger>
-  </Triggers>
-  <Principals>
-    <Principal id=""Author"">
-      <UserId>{user}</UserId>
-      <LogonType>InteractiveToken</LogonType>
-      <RunLevel>HighestAvailable</RunLevel>
-    </Principal>
-  </Principals>
-  <Settings>
-    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
-    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
-    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
-    <AllowHardTerminate>true</AllowHardTerminate>
-    <StartWhenAvailable>true</StartWhenAvailable>
-    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
-    <IdleSettings>
-      <StopOnIdleEnd>false</StopOnIdleEnd>
-      <RestartOnIdle>false</RestartOnIdle>
-    </IdleSettings>
-    <AllowStartOnDemand>true</AllowStartOnDemand>
-    <Enabled>true</Enabled>
-    <Hidden>false</Hidden>
-    <RunOnlyIfIdle>false</RunOnlyIfIdle>
-    <WakeToRun>false</WakeToRun>
-    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
-    <Priority>7</Priority>
-  </Settings>
-  <Actions Context=""Author"">
-    <Exec>
-      <Command>{command}</Command>
-      <Arguments>{TaskArguments}</Arguments>
-      <WorkingDirectory>{directory}</WorkingDirectory>
-    </Exec>
-  </Actions>
-</Task>";
+        return $"""
+<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo><URI>{uri}</URI><Description>{description}</Description></RegistrationInfo>
+  <Triggers><LogonTrigger><Enabled>true</Enabled><UserId>{user}</UserId></LogonTrigger></Triggers>
+  <Principals><Principal id="Author"><UserId>{user}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>HighestAvailable</RunLevel></Principal></Principals>
+  <Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><AllowHardTerminate>true</AllowHardTerminate><StartWhenAvailable>true</StartWhenAvailable><Enabled>true</Enabled><Hidden>false</Hidden><ExecutionTimeLimit>PT0S</ExecutionTimeLimit><Priority>7</Priority></Settings>
+  <Actions Context="Author"><Exec><Command>{command}</Command><Arguments>--tray</Arguments><WorkingDirectory>{directory}</WorkingDirectory></Exec></Actions>
+</Task>
+""";
     }
 
     private static bool IsTrustedLocation(string path)
     {
-        var roots = new[]
+        if (!SafeFileStore.IsSafePath(path, false))
         {
-            Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
-            Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86)
+            return false;
+        }
+
+        var directory = Path.GetDirectoryName(path);
+        if (string.IsNullOrEmpty(directory) || !IsDirectoryTrusted(directory, true))
+        {
+            return false;
+        }
+
+        directory = Path.GetDirectoryName(directory);
+        while (!string.IsNullOrEmpty(directory))
+        {
+            if (!IsDirectoryTrusted(directory, false))
+            {
+                return false;
+            }
+            directory = Path.GetDirectoryName(directory);
+        }
+
+        return IsFileTrusted(path);
+    }
+
+    private static bool IsDirectoryTrusted(string path, bool allowCreation)
+    {
+        try
+        {
+            var info = new DirectoryInfo(path);
+            if (!info.Exists || (info.Attributes & FileAttributes.ReparsePoint) != 0)
+            {
+                return false;
+            }
+            return !HasWritableAccessForUntrustedPrincipal(info.GetAccessControl().GetAccessRules(true, true, typeof(SecurityIdentifier)), allowCreation);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+        {
+            return false;
+        }
+    }
+
+    private static bool IsFileTrusted(string path)
+    {
+        try
+        {
+            var info = new FileInfo(path);
+            if (!info.Exists || (info.Attributes & FileAttributes.ReparsePoint) != 0)
+            {
+                return false;
+            }
+            return !HasWritableAccessForUntrustedPrincipal(info.GetAccessControl().GetAccessRules(true, true, typeof(SecurityIdentifier)), true);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+        {
+            return false;
+        }
+    }
+
+    private static bool HasWritableAccessForUntrustedPrincipal(AuthorizationRuleCollection rules, bool includeCreation)
+    {
+        using var identity = WindowsIdentity.GetCurrent();
+        var untrustedSids = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null).Value,
+            new SecurityIdentifier(WellKnownSidType.AuthenticatedUserSid, null).Value,
+            new SecurityIdentifier(WellKnownSidType.WorldSid, null).Value,
+            new SecurityIdentifier(WellKnownSidType.NTAuthoritySid, null).Value
         };
 
-        foreach (var root in roots)
+        if (identity.User is not null)
         {
-            if (string.IsNullOrEmpty(root))
+            untrustedSids.Add(identity.User.Value);
+        }
+
+        if (identity.Groups is not null)
+        {
+            foreach (var group in identity.Groups)
+            {
+                if (group is SecurityIdentifier sid
+                    && !sid.IsWellKnown(WellKnownSidType.BuiltinAdministratorsSid)
+                    && !sid.IsWellKnown(WellKnownSidType.LocalSystemSid))
+                {
+                    untrustedSids.Add(sid.Value);
+                }
+            }
+        }
+
+        var writable = FileSystemRights.Delete
+                       | FileSystemRights.DeleteSubdirectoriesAndFiles
+                       | FileSystemRights.ChangePermissions
+                       | FileSystemRights.TakeOwnership;
+
+        if (includeCreation)
+        {
+            writable |= FileSystemRights.WriteData | FileSystemRights.AppendData;
+        }
+
+        foreach (FileSystemAccessRule rule in rules)
+        {
+            if (rule.AccessControlType != AccessControlType.Allow
+                || rule.PropagationFlags.HasFlag(PropagationFlags.InheritOnly)
+                || ((int)rule.FileSystemRights & (int)writable) == 0
+                   && ((int)rule.FileSystemRights & GenericWriteBits) == 0)
             {
                 continue;
             }
 
-            var prefix = root.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
-
-            if (path.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+            if (rule.IdentityReference is not SecurityIdentifier sid)
             {
-                return !HasWritableAncestor(path, root);
+                return true;
             }
-        }
 
-        return false;
-    }
-
-    private static bool HasWritableAncestor(string path, string root)
-    {
-        var directory = Path.GetDirectoryName(path);
-
-        while (!string.IsNullOrEmpty(directory)
-               && directory.StartsWith(root, StringComparison.OrdinalIgnoreCase))
-        {
-            try
+            if (sid.IsWellKnown(WellKnownSidType.BuiltinAdministratorsSid)
+                || sid.IsWellKnown(WellKnownSidType.LocalSystemSid))
             {
-                var info = new DirectoryInfo(directory);
-
-                if ((info.Attributes & FileAttributes.ReparsePoint) != 0)
-                {
-                    return true;
-                }
-
-                if (string.Equals(directory.TrimEnd(Path.DirectorySeparatorChar), root.TrimEnd(Path.DirectorySeparatorChar), StringComparison.OrdinalIgnoreCase))
-                {
-                    break;
-                }
-
-                directory = Path.GetDirectoryName(directory);
+                continue;
             }
-            catch (Exception)
+
+            if (untrustedSids.Contains(sid.Value))
             {
                 return true;
             }
         }
 
         return false;
-    }
-
-    private static (int Code, string Output) Run(string arguments)
-    {
-        if (!File.Exists(SchtasksPath))
-        {
-            LogService.Warn("schtasks.exe was not found in the system directory.");
-            return (-1, "schtasks.exe not found");
-        }
-
-        try
-        {
-            var encoding = ResolveOutputEncoding();
-            var startInfo = new ProcessStartInfo(SchtasksPath, arguments)
-            {
-                CreateNoWindow = true,
-                UseShellExecute = false,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                StandardOutputEncoding = encoding,
-                StandardErrorEncoding = encoding
-            };
-
-            using var process = Process.Start(startInfo);
-
-            if (process is null)
-            {
-                return (-1, "schtasks did not start");
-            }
-
-            var output = process.StandardOutput.ReadToEndAsync();
-            var error = process.StandardError.ReadToEndAsync();
-
-            if (!process.WaitForExit(15000))
-            {
-                try
-                {
-                    process.Kill(true);
-                }
-                catch (Exception)
-                {
-                }
-
-                LogService.Warn("schtasks timed out: " + arguments);
-                return (-2, "timeout");
-            }
-
-            var text = (output.GetAwaiter().GetResult() + " " + error.GetAwaiter().GetResult()).Trim();
-            return (process.ExitCode, text);
-        }
-        catch (Exception exception) when (exception is Win32Exception or IOException or InvalidOperationException or PlatformNotSupportedException or NotSupportedException)
-        {
-            LogService.Error("schtasks invocation failed", exception);
-            return (-1, exception.Message);
-        }
-    }
-
-    private static Encoding ResolveOutputEncoding()
-    {
-        try
-        {
-            Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
-            var codePage = CultureInfo.CurrentCulture.TextInfo.OEMCodePage;
-            return Encoding.GetEncoding(codePage);
-        }
-        catch (Exception)
-        {
-            return Encoding.UTF8;
-        }
     }
 }

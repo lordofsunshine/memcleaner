@@ -70,6 +70,43 @@
                     </Grid>
                 </Border>
 
+                <Border Style="{StaticResource Card}" Padding="24,20" Margin="0,14,0,0">
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <StackPanel Margin="0,0,20,0">
+                            <TextBlock Text="{loc:Tr updateSectionTitle}" Style="{StaticResource SectionTitle}" />
+                            <TextBlock Text="{Binding InstalledVersionText}"
+                                       Style="{StaticResource CaptionText}"
+                                       Margin="0,6,0,0" />
+                            <TextBlock Text="{Binding UpdateStatusText}"
+                                       FontSize="12"
+                                       TextWrapping="Wrap"
+                                       Foreground="{Binding UpdateStatusBrush}"
+                                       Margin="0,6,0,0"
+                                       Visibility="{Binding HasUpdateStatus, Converter={StaticResource BoolToVis}}" />
+                            <Button Style="{StaticResource PrimaryButton}"
+                                    Height="36"
+                                    Padding="16,0"
+                                    FontSize="12.5"
+                                    Content="{loc:Tr updateDownload}"
+                                    Command="{Binding OpenUpdateCommand}"
+                                    HorizontalAlignment="Left"
+                                    Margin="0,10,0,0"
+                                    AutomationProperties.Name="{loc:Tr updateDownload}"
+                                    Visibility="{Binding ShowUpdateNotice, Converter={StaticResource BoolToVis}}" />
+                        </StackPanel>
+                        <Button Grid.Column="1"
+                                Style="{StaticResource GhostButton}"
+                                Content="{loc:Tr updateCheck}"
+                                Command="{Binding CheckUpdatesCommand}"
+                                VerticalAlignment="Center"
+                                AutomationProperties.Name="{loc:Tr updateCheck}" />
+                    </Grid>
+                </Border>
+
                 <Border Style="{StaticResource Card}" Padding="24,22" Margin="0,14,0,0">
                     <StackPanel>
                         <Grid>

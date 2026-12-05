@@ -43,6 +43,16 @@ public sealed class AppSettings
         ThresholdPercent = Math.Clamp(ThresholdPercent, 40, 99);
         CooldownMinutes = Math.Clamp(CooldownMinutes, 1, 120);
         ExcludedProcesses = ExcludedProcesses ?? string.Empty;
+        const CleanupArea validAreas = CleanupArea.WorkingSets | CleanupArea.StandbyList | CleanupArea.ModifiedPageList | CleanupArea.SystemFileCache;
+        if ((int)Areas < 0)
+        {
+            Areas = CleanupArea.None;
+        }
+        Areas &= validAreas;
+        if (!UseInterval && !UseThreshold)
+        {
+            AutoCleanEnabled = false;
+        }
         Language = Language?.ToLowerInvariant() is "en" or "ru" ? Language.ToLowerInvariant() : "system";
     }
 }

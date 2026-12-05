@@ -4,3 +4,14 @@ publish/
 .vs/
 *.user
 *.suo
+
+**/bin/
+**/obj/
+**/publish/
+**/dist/
+TestResults/
+**/installer/*.exe
+SHA256SUMS.txt
+
+.freebuff/
+.cloud-attachments/

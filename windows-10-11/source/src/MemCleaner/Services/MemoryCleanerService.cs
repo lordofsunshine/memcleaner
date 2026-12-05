@@ -1,8 +1,6 @@
 using System.ComponentModel;
 using System.Diagnostics;
-using System.IO;
 using System.Runtime.InteropServices;
-using System.Security;
 using MemCleaner.Interop;
 using MemCleaner.Localization;
 using MemCleaner.Models;
@@ -23,158 +21,174 @@ public sealed class MemoryCleanerService
 
     private CleanResult Clean(CleanupArea areas, string exclusions, CancellationToken token)
     {
+        if (areas == CleanupArea.None)
+        {
+            return new CleanResult { Errors = new[] { Loc.T("validationAreas") } };
+        }
+
         var before = _probe.Read();
-        var workingSetBefore = TotalWorkingSetBytes();
         var stopwatch = Stopwatch.StartNew();
         var errors = new List<string>();
-        var excluded = ParseExclusions(exclusions);
-        var quotaEnabled = EnablePrivilege("SeProfileSingleProcessPrivilege");
-        EnablePrivilege("SeIncreaseQuotaPrivilege");
+        var completed = 0;
+        var excluded = ProcessExclusionParser.Parse(exclusions);
 
-        try
+        if (!token.IsCancellationRequested && areas.HasFlag(CleanupArea.WorkingSets))
         {
-            if (areas.HasFlag(CleanupArea.WorkingSets) && !token.IsCancellationRequested)
+            RunArea(errors, "areaWorkingSets", () =>
             {
-                RunArea(errors, "areaWorkingSets", () => TrimWorkingSets(excluded, token));
-            }
+                if (excluded.Count == 0)
+                {
+                    try
+                    {
+                        using var privilege = EnablePrivilege("SeProfileSingleProcessPrivilege");
+                        SetMemoryList(NativeMethods.MemoryEmptyWorkingSets);
+                        return;
+                    }
+                    catch (Exception error) when (error is not OutOfMemoryException and not StackOverflowException and not AccessViolationException and not ThreadAbortException)
+                    {
+                        LogService.Warn("The system-wide working-set operation was unavailable; using process-level cleanup: " + error.Message);
+                    }
+                }
 
-            if (areas.HasFlag(CleanupArea.StandbyList) && !token.IsCancellationRequested)
-            {
-                RunArea(errors, "areaStandby", () => SetMemoryList(NativeMethods.MemoryPurgeStandbyList));
-            }
-
-            if (areas.HasFlag(CleanupArea.ModifiedPageList) && !token.IsCancellationRequested)
-            {
-                RunArea(errors, "areaModified", () => SetMemoryList(NativeMethods.MemoryFlushModifiedList));
-            }
-
-            if (areas.HasFlag(CleanupArea.SystemFileCache) && !token.IsCancellationRequested)
-            {
-                RunArea(errors, "areaFileCache", FlushFileCache);
-            }
+                var processResult = TrimWorkingSets(excluded, token);
+                if (processResult.Succeeded == 0)
+                {
+                    throw new InvalidOperationException(Loc.T("errorWorkingSetsNone"));
+                }
+                if (processResult.Failed > 0)
+                {
+                    errors.Add(Loc.F("errorWorkingSetsPartial", processResult.Succeeded, processResult.Failed));
+                }
+            }, ref completed);
         }
-        finally
+
+        if (!token.IsCancellationRequested && areas.HasFlag(CleanupArea.StandbyList))
         {
-            DisablePrivilege("SeIncreaseQuotaPrivilege");
-            DisablePrivilege("SeProfileSingleProcessPrivilege");
+            RunArea(errors, "areaStandby", () =>
+            {
+                using var privilege = EnablePrivilege("SeProfileSingleProcessPrivilege");
+                SetMemoryList(NativeMethods.MemoryPurgeStandbyList);
+            }, ref completed);
+        }
+
+        if (!token.IsCancellationRequested && areas.HasFlag(CleanupArea.ModifiedPageList))
+        {
+            RunArea(errors, "areaModified", () =>
+            {
+                SetMemoryList(NativeMethods.MemoryFlushModifiedList);
+            }, ref completed);
+        }
+
+        if (!token.IsCancellationRequested && areas.HasFlag(CleanupArea.SystemFileCache))
+        {
+            RunArea(errors, "areaFileCache", () =>
+            {
+                using var privilege = EnablePrivilege("SeIncreaseQuotaPrivilege");
+                FlushFileCache();
+            }, ref completed);
         }
 
         stopwatch.Stop();
         var after = _probe.Read();
-        var workingSetAfter = TotalWorkingSetBytes();
-        var availableGain = (double)after.AvailableBytes - before.AvailableBytes;
-        var workingSetGain = (double)workingSetBefore - workingSetAfter;
-        var freed = Math.Max(0, availableGain) + Math.Max(0, workingSetGain);
+        var increase = after.AvailableBytes > before.AvailableBytes
+            ? after.AvailableBytes - before.AvailableBytes
+            : 0;
 
         foreach (var error in errors)
         {
-            LogService.Warn("Cleanup area failed: " + error);
+            LogService.Warn("Cleanup operation failed: " + error);
         }
 
         return new CleanResult
         {
-            FreedBytes = (ulong)freed,
+            AvailableIncreaseBytes = increase,
             Duration = stopwatch.Elapsed,
-            Succeeded = errors.Count == 0,
+            Succeeded = errors.Count == 0 && !token.IsCancellationRequested && completed > 0,
+            Cancelled = token.IsCancellationRequested,
+            CompletedAreas = completed,
             Errors = errors
         };
     }
 
-    private static void RunArea(ICollection<string> errors, string areaKey, Action action)
+    private static void RunArea(ICollection<string> errors, string areaKey, Action action, ref int completed)
     {
         try
         {
             action();
+            completed++;
         }
-        catch (Exception error) when (error is Win32Exception or InvalidOperationException or UnauthorizedAccessException or IOException or SecurityException)
+        catch (Exception error) when (error is not OperationCanceledException and not OutOfMemoryException and not StackOverflowException and not AccessViolationException and not ThreadAbortException)
         {
             errors.Add(Loc.F("errorAreaPrefix", Loc.T(areaKey), error.Message));
         }
     }
 
-    private static void TrimWorkingSets(HashSet<string> excluded, CancellationToken token)
+    private static (int Succeeded, int Failed) TrimWorkingSets(HashSet<string> excluded, CancellationToken token)
     {
-        if (excluded.Count == 0)
-        {
-            SetMemoryList(NativeMethods.MemoryEmptyWorkingSets);
-            return;
-        }
-
-        if (!EnablePrivilege("SeDebugPrivilege"))
-        {
-            throw new InvalidOperationException(Loc.T("errorDebugPrivilege"));
-        }
-
-        try
-        {
-            var current = Environment.ProcessId;
-
-            foreach (var process in Process.GetProcesses())
-            {
-                try
-                {
-                    if (token.IsCancellationRequested)
-                    {
-                        return;
-                    }
-
-                    if (process.Id == current || process.Id <= 4 || excluded.Contains(process.ProcessName))
-                    {
-                        continue;
-                    }
-
-                    var handle = NativeMethods.OpenProcess(
-                        NativeMethods.ProcessSetQuota | NativeMethods.ProcessQueryLimitedInformation,
-                        false,
-                        process.Id);
-
-                    if (handle == IntPtr.Zero)
-                    {
-                        continue;
-                    }
-
-                    try
-                    {
-                        NativeMethods.EmptyWorkingSet(handle);
-                    }
-                    finally
-                    {
-                        NativeMethods.CloseHandle(handle);
-                    }
-                }
-                catch (InvalidOperationException)
-                {
-                }
-                catch (Win32Exception)
-                {
-                }
-                finally
-                {
-                    process.Dispose();
-                }
-            }
-        }
-        finally
-        {
-            DisablePrivilege("SeDebugPrivilege");
-        }
-    }
-
-    private static ulong TotalWorkingSetBytes()
-    {
-        ulong total = 0;
+        using var debugPrivilege = TryEnablePrivilege("SeDebugPrivilege");
+        var current = Environment.ProcessId;
+        var succeeded = 0;
+        var failed = 0;
 
         foreach (var process in Process.GetProcesses())
         {
             try
             {
-                total += (ulong)process.WorkingSet64;
+                token.ThrowIfCancellationRequested();
+                if (process.Id == current || process.Id <= 4)
+                {
+                    continue;
+                }
+
+                string name;
+                try
+                {
+                    name = process.ProcessName;
+                }
+                catch (InvalidOperationException)
+                {
+                    continue;
+                }
+
+                if (excluded.Contains(name))
+                {
+                    continue;
+                }
+
+                var handle = NativeMethods.OpenProcess(
+                    NativeMethods.ProcessSetQuota | NativeMethods.ProcessQueryInformation,
+                    false,
+                    process.Id);
+
+                if (handle == IntPtr.Zero)
+                {
+                    failed++;
+                    continue;
+                }
+
+                try
+                {
+                    if (NativeMethods.EmptyWorkingSet(handle))
+                    {
+                        succeeded++;
+                    }
+                    else
+                    {
+                        failed++;
+                    }
+                }
+                finally
+                {
+                    NativeMethods.CloseHandle(handle);
+                }
             }
-            catch (InvalidOperationException)
+            catch (OperationCanceledException)
             {
+                throw;
             }
-            catch (Win32Exception)
+            catch (Exception error) when (error is InvalidOperationException or Win32Exception or UnauthorizedAccessException)
             {
+                failed++;
             }
             finally
             {
@@ -182,45 +196,26 @@ public sealed class MemoryCleanerService
             }
         }
 
-        return total;
-    }
-
-    private static HashSet<string> ParseExclusions(string value)
-    {
-        var result = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
-        if (string.IsNullOrWhiteSpace(value))
+        if (failed > 0)
         {
-            return result;
+            LogService.Warn($"Working sets changed for {succeeded} processes; {failed} processes were skipped.");
         }
 
-        foreach (var part in value.Split(new[] { ',', ';', '\n', '\r' }, StringSplitOptions.RemoveEmptyEntries))
-        {
-            var name = part.Trim().Trim('"').Trim();
-
-            if (name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
-            {
-                name = name[..^4];
-            }
-
-            if (name.Length > 0)
-            {
-                result.Add(name);
-            }
-        }
-
-        return result;
+        return (succeeded, failed);
     }
 
     private static void SetMemoryList(int command)
     {
-        var buffer = Marshal.AllocHGlobal(sizeof(int));
+        if (!NativeMethods.HasMemoryListApi())
+        {
+            throw new PlatformNotSupportedException("The Windows memory list API is unavailable.");
+        }
 
+        var buffer = Marshal.AllocHGlobal(sizeof(int));
         try
         {
             Marshal.WriteInt32(buffer, command);
             var status = NativeMethods.NtSetSystemInformation(NativeMethods.SystemMemoryListInformation, buffer, sizeof(int));
-
             if (status < 0)
             {
                 throw new InvalidOperationException(Loc.F("errorNtStatus", status));
@@ -234,15 +229,12 @@ public sealed class MemoryCleanerService
 
     private static void FlushFileCache()
     {
-        var minusOne = new UIntPtr(ulong.MaxValue);
         var info = new NativeMethods.FileCacheInformation
         {
-            MinimumWorkingSet = minusOne,
-            MaximumWorkingSet = minusOne
+            MinimumWorkingSet = new UIntPtr(ulong.MaxValue),
+            MaximumWorkingSet = new UIntPtr(ulong.MaxValue)
         };
-
         var buffer = Marshal.AllocHGlobal(Marshal.SizeOf<NativeMethods.FileCacheInformation>());
-
         try
         {
             Marshal.StructureToPtr(info, buffer, false);
@@ -250,10 +242,9 @@ public sealed class MemoryCleanerService
                 NativeMethods.SystemFileCacheInformation,
                 buffer,
                 Marshal.SizeOf<NativeMethods.FileCacheInformation>());
-
             if (status < 0)
             {
-                LogService.Warn($"File cache limits reset returned 0x{status:X8}, applying flush only.");
+                LogService.Warn($"File cache limits reset returned 0x{status:X8}; the cache flush will continue.");
             }
         }
         finally
@@ -267,81 +258,122 @@ public sealed class MemoryCleanerService
         }
     }
 
-    private static void DisablePrivilege(string name)
+    private static PrivilegeLease? TryEnablePrivilege(string name)
     {
-        if (!NativeMethods.OpenProcessToken(
-                NativeMethods.GetCurrentProcess(),
-                NativeMethods.TokenAdjustPrivileges | NativeMethods.TokenQuery,
-                out var token))
-        {
-            return;
-        }
-
         try
         {
-            if (!NativeMethods.LookupPrivilegeValue(null, name, out var luid))
-            {
-                return;
-            }
-
-            var state = new NativeMethods.TokenPrivileges
-            {
-                Count = 1,
-                Luid = luid,
-                Attributes = 0
-            };
-
-            NativeMethods.AdjustTokenPrivileges(token, false, ref state, 0, IntPtr.Zero, IntPtr.Zero);
+            return EnablePrivilege(name);
         }
-        finally
+        catch (Exception error) when (error is not OutOfMemoryException and not StackOverflowException and not AccessViolationException and not ThreadAbortException)
         {
-            NativeMethods.CloseHandle(token);
+            LogService.Warn("Optional privilege " + name + " is unavailable; accessible processes will still be processed: " + error.Message);
+            return null;
         }
     }
 
-    private static bool EnablePrivilege(string name)
+    private static PrivilegeLease EnablePrivilege(string name)
     {
         if (!NativeMethods.OpenProcessToken(
                 NativeMethods.GetCurrentProcess(),
                 NativeMethods.TokenAdjustPrivileges | NativeMethods.TokenQuery,
                 out var token))
         {
-            LogService.Warn("Could not open the process token for " + name);
-            return false;
+            throw new Win32Exception(Marshal.GetLastWin32Error(), "Could not open the process token for privilege " + name + ".");
         }
 
+        IntPtr previous = IntPtr.Zero;
         try
         {
             if (!NativeMethods.LookupPrivilegeValue(null, name, out var luid))
             {
-                LogService.Warn("Privilege " + name + " is not available on this system.");
-                return false;
+                throw new Win32Exception(Marshal.GetLastWin32Error(), "Privilege " + name + " is not available on this system.");
             }
 
-            var state = new NativeMethods.TokenPrivileges
+            var requested = new NativeMethods.TokenPrivileges
             {
                 Count = 1,
                 Luid = luid,
                 Attributes = NativeMethods.SePrivilegeEnabled
             };
+            previous = Marshal.AllocHGlobal(Marshal.SizeOf<NativeMethods.TokenPrivileges>());
+            Marshal.SetLastPInvokeError(0);
+            var adjusted = NativeMethods.AdjustTokenPrivileges(
+                token,
+                false,
+                ref requested,
+                Marshal.SizeOf<NativeMethods.TokenPrivileges>(),
+                previous,
+                IntPtr.Zero);
+            var error = Marshal.GetLastPInvokeError();
 
-            if (!NativeMethods.AdjustTokenPrivileges(token, false, ref state, 0, IntPtr.Zero, IntPtr.Zero))
+            if (!adjusted || error == NativeMethods.ErrorNotAllAssigned)
             {
-                LogService.Warn("Could not enable " + name);
-                return false;
+                if (adjusted)
+                {
+                    RestorePrivilege(token, previous);
+                }
+                throw new Win32Exception(error == 0 ? Marshal.GetLastWin32Error() : error, "Privilege " + name + " could not be enabled.");
             }
 
-            if (Marshal.GetLastWin32Error() == NativeMethods.ErrorNotAllAssigned)
-            {
-                LogService.Warn("Privilege " + name + " is not assigned to this process.");
-                return false;
-            }
-
-            return true;
+            var lease = new PrivilegeLease(token, previous);
+            token = IntPtr.Zero;
+            previous = IntPtr.Zero;
+            return lease;
         }
         finally
         {
-            NativeMethods.CloseHandle(token);
+            if (previous != IntPtr.Zero)
+            {
+                Marshal.FreeHGlobal(previous);
+            }
+            if (token != IntPtr.Zero)
+            {
+                NativeMethods.CloseHandle(token);
+            }
+        }
+    }
+
+    private static void RestorePrivilege(IntPtr token, IntPtr previousPointer)
+    {
+        var previous = Marshal.PtrToStructure<NativeMethods.TokenPrivileges>(previousPointer);
+        Marshal.SetLastPInvokeError(0);
+        var restored = NativeMethods.AdjustTokenPrivileges(token, false, ref previous, 0, IntPtr.Zero, IntPtr.Zero);
+        var error = Marshal.GetLastPInvokeError();
+        if (!restored || error == NativeMethods.ErrorNotAllAssigned)
+        {
+            LogService.Warn("The previous privilege state could not be fully restored (" + error + ").");
+        }
+    }
+
+    private sealed class PrivilegeLease : IDisposable
+    {
+        private IntPtr _token;
+        private IntPtr _previous;
+
+        public PrivilegeLease(IntPtr token, IntPtr previous)
+        {
+            _token = token;
+            _previous = previous;
+        }
+
+        public void Dispose()
+        {
+            if (_token == IntPtr.Zero)
+            {
+                return;
+            }
+
+            try
+            {
+                RestorePrivilege(_token, _previous);
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(_previous);
+                NativeMethods.CloseHandle(_token);
+                _previous = IntPtr.Zero;
+                _token = IntPtr.Zero;
+            }
         }
     }
 }

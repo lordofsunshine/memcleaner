@@ -34,9 +34,6 @@ public static class Humanize
     public static string Seconds(double value)
         => Loc.F("unitSeconds", value.ToString("0.0", Loc.Current.Culture));
 
-    public static string Minutes(int value)
-        => Loc.F("unitMinutes", value.ToString(Loc.Current.Culture));
-
     public static string TotalOf(string total) => Loc.F("totalOf", total);
 
     public static string Areas(CleanupArea areas)

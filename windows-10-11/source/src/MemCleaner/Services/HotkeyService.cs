@@ -1,4 +1,3 @@
-using System.Windows;
 using System.Windows.Interop;
 using MemCleaner.Interop;
 
@@ -12,53 +11,56 @@ public sealed class HotkeyService : IDisposable
     private const uint ModNoRepeat = 0x4000;
     private const uint KeyM = 0x4D;
 
-    private readonly IntPtr _window;
-    private readonly HwndSource? _source;
+    private readonly HwndSource _source;
     private readonly Action _callback;
     private bool _registered;
     private bool _wanted;
+    private bool _disposed;
 
-    public HotkeyService(Window window, Action callback)
+    public HotkeyService(Action callback)
     {
         _callback = callback;
-        _window = new WindowInteropHelper(window).EnsureHandle();
-        _source = HwndSource.FromHwnd(_window);
-
-        if (_source is not null)
+        var parameters = new HwndSourceParameters("MemCleaner.Hotkey")
         {
-            _source.AddHook(WndProc);
-        }
+            Width = 0,
+            Height = 0,
+            WindowStyle = 0,
+            UsesPerPixelOpacity = false
+        };
+        _source = new HwndSource(parameters);
+        _source.AddHook(WndProc);
     }
-
-    public bool IsRegistered => _registered;
 
     public bool SetEnabled(bool enabled)
     {
+        if (_disposed)
+        {
+            return false;
+        }
+
         if (enabled == _wanted)
         {
             return _registered || !enabled;
         }
 
         _wanted = enabled;
-
-        if (_window == IntPtr.Zero)
-        {
-            return false;
-        }
-
         if (enabled)
         {
-            _registered = NativeMethods.RegisterHotKey(_window, HotkeyId, ModControl | ModShift | ModNoRepeat, KeyM);
+            _registered = NativeMethods.RegisterHotKey(
+                _source.Handle,
+                HotkeyId,
+                ModControl | ModShift | ModNoRepeat,
+                KeyM);
 
             if (!_registered)
             {
-                LogService.Warn("Could not register Ctrl+Shift+M, another program probably owns it.");
+                LogService.Warn("Could not register Ctrl+Shift+M; another application may already use it.");
             }
 
             return _registered;
         }
 
-        NativeMethods.UnregisterHotKey(_window, HotkeyId);
+        NativeMethods.UnregisterHotKey(_source.Handle, HotkeyId);
         _registered = false;
         return true;
     }
@@ -76,12 +78,19 @@ public sealed class HotkeyService : IDisposable
 
     public void Dispose()
     {
+        if (_disposed)
+        {
+            return;
+        }
+
         if (_registered)
         {
-            NativeMethods.UnregisterHotKey(_window, HotkeyId);
+            NativeMethods.UnregisterHotKey(_source.Handle, HotkeyId);
             _registered = false;
         }
 
-        _source?.RemoveHook(WndProc);
+        _source.RemoveHook(WndProc);
+        _source.Dispose();
+        _disposed = true;
     }
 }

@@ -1,7 +1,5 @@
-using System.Diagnostics;
 using System.Windows;
 using System.Windows.Media;
-using System.Windows.Threading;
 
 namespace MemCleaner.Controls;
 
@@ -13,28 +11,18 @@ public sealed class Sparkline : FrameworkElement
 
     public static readonly DependencyProperty AccentBrushProperty = DependencyProperty.Register(
         nameof(AccentBrush), typeof(Brush), typeof(Sparkline),
-        new FrameworkPropertyMetadata(DefaultAccent(), FrameworkPropertyMetadataOptions.AffectsRender));
+        new FrameworkPropertyMetadata(DefaultAccent(), FrameworkPropertyMetadataOptions.AffectsRender, OnAccentChanged));
 
-    private const double TransitionMilliseconds = 600;
-
-    private readonly DispatcherTimer _timer;
     private double[] _display = Array.Empty<double>();
-    private double[] _from = Array.Empty<double>();
-    private double[] _target = Array.Empty<double>();
-    private long _startedAt;
-
+    private StreamGeometry? _fillGeometry;
+    private StreamGeometry? _lineGeometry;
+    private bool _geometryDirty = true;
+    private Point _lastPoint;
     private Pen? _linePen;
     private Brush? _fillBrush;
     private Brush? _haloBrush;
     private Brush? _dotBrush;
-    private Brush? _cachedAccent;
-
-    public Sparkline()
-    {
-        _timer = new DispatcherTimer(DispatcherPriority.Render) { Interval = TimeSpan.FromMilliseconds(16) };
-        _timer.Tick += (_, _) => Step();
-        Unloaded += (_, _) => _timer.Stop();
-    }
+    private SolidColorBrush? _cachedAccent;
 
     public IEnumerable<double>? Samples
     {
@@ -50,24 +38,64 @@ public sealed class Sparkline : FrameworkElement
 
     protected override void OnRender(DrawingContext context)
     {
-        var values = _display.Length >= 2 ? _display : Samples?.ToArray();
-
-        if (values is null || values.Length < 2)
+        if (_display.Length < 2 || ActualWidth < 20 || ActualHeight < 10)
         {
             return;
         }
 
-        var width = ActualWidth;
-        var height = ActualHeight;
+        if (_geometryDirty)
+        {
+            RebuildGeometry();
+        }
 
-        if (width < 20 || height < 10)
+        if (_fillGeometry is null || _lineGeometry is null)
         {
             return;
         }
 
-        var minimum = values.Min();
-        var maximum = values.Max();
+        var accent = AccentBrush as SolidColorBrush ?? DefaultAccent();
+        EnsureBrushes(accent);
+        context.DrawGeometry(_fillBrush, null, _fillGeometry);
+        context.DrawGeometry(null, _linePen, _lineGeometry);
 
+        context.DrawEllipse(_haloBrush, null, _lastPoint, 6, 6);
+        context.DrawEllipse(_dotBrush, null, _lastPoint, 2.6, 2.6);
+    }
+
+    protected override void OnRenderSizeChanged(SizeChangedInfo sizeInfo)
+    {
+        _geometryDirty = true;
+        base.OnRenderSizeChanged(sizeInfo);
+        InvalidateVisual();
+    }
+
+    private static void OnSamplesChanged(DependencyObject dependencyObject, DependencyPropertyChangedEventArgs args)
+    {
+        var control = (Sparkline)dependencyObject;
+        control._display = (args.NewValue as IEnumerable<double>)?.ToArray() ?? Array.Empty<double>();
+        control._geometryDirty = true;
+        control.InvalidateVisual();
+    }
+
+    private static void OnAccentChanged(DependencyObject dependencyObject, DependencyPropertyChangedEventArgs args)
+    {
+        var control = (Sparkline)dependencyObject;
+        control._cachedAccent = null;
+        control.InvalidateVisual();
+    }
+
+    private void RebuildGeometry()
+    {
+        _geometryDirty = false;
+        if (_display.Length < 2 || ActualWidth < 20 || ActualHeight < 10)
+        {
+            _fillGeometry = null;
+            _lineGeometry = null;
+            return;
+        }
+
+        var minimum = _display.Min();
+        var maximum = _display.Max();
         if (maximum - minimum < 6)
         {
             var middle = (maximum + minimum) / 2;
@@ -78,103 +106,46 @@ public sealed class Sparkline : FrameworkElement
         var padding = (maximum - minimum) * 0.18;
         minimum -= padding;
         maximum += padding;
-
         var top = 4d;
-        var bottom = height - 2;
-        var step = width / (values.Length - 1);
-        var points = new Point[values.Length];
+        var bottom = ActualHeight - 2;
+        var step = ActualWidth / (_display.Length - 1);
+        var first = GetPoint(0, step, bottom, top, minimum, maximum);
+        _lastPoint = GetPoint(_display.Length - 1, step, bottom, top, minimum, maximum);
 
-        for (var index = 0; index < values.Length; index++)
-        {
-            var ratio = (values[index] - minimum) / (maximum - minimum);
-            var x = index * step;
-            var y = bottom - ratio * (bottom - top);
-            points[index] = new Point(x, y);
-        }
-
-        var accent = AccentBrush as SolidColorBrush ?? new SolidColorBrush(Color.FromRgb(0x3D, 0xDC, 0x84));
-        var color = accent.Color;
-        EnsureBrushes(accent, color);
-
-        var area = new StreamGeometry();
-
-        using (var geometry = area.Open())
+        var fill = new StreamGeometry();
+        using (var geometry = fill.Open())
         {
             geometry.BeginFigure(new Point(0, bottom), true, true);
-            geometry.PolyLineTo(points, true, false);
-            geometry.LineTo(new Point(width, bottom), true, false);
+            geometry.LineTo(first, true, false);
+            for (var index = 1; index < _display.Length; index++)
+            {
+                geometry.LineTo(GetPoint(index, step, bottom, top, minimum, maximum), true, false);
+            }
+            geometry.LineTo(new Point(ActualWidth, bottom), true, false);
         }
-
-        area.Freeze();
-        context.DrawGeometry(_fillBrush, null, area);
+        fill.Freeze();
 
         var line = new StreamGeometry();
-
         using (var geometry = line.Open())
         {
-            geometry.BeginFigure(points[0], false, false);
-            geometry.PolyLineTo(points.Skip(1).ToArray(), true, false);
+            geometry.BeginFigure(first, false, false);
+            for (var index = 1; index < _display.Length; index++)
+            {
+                geometry.LineTo(GetPoint(index, step, bottom, top, minimum, maximum), true, false);
+            }
         }
-
         line.Freeze();
-        context.DrawGeometry(null, _linePen, line);
-
-        var last = points[^1];
-        context.DrawEllipse(_haloBrush, null, last, 6, 6);
-        context.DrawEllipse(_dotBrush, null, last, 2.6, 2.6);
+        _fillGeometry = fill;
+        _lineGeometry = line;
     }
 
-    private static void OnSamplesChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
+    private Point GetPoint(int index, double step, double bottom, double top, double minimum, double maximum)
     {
-        var sparkline = (Sparkline)d;
-        var values = (e.NewValue as IEnumerable<double>)?.ToArray();
-
-        if (values is null)
-        {
-            sparkline._display = Array.Empty<double>();
-            sparkline._timer.Stop();
-            sparkline.InvalidateVisual();
-            return;
-        }
-
-        if (sparkline._display.Length != values.Length || sparkline._display.Length == 0)
-        {
-            sparkline._display = values;
-            sparkline._from = values;
-            sparkline._target = values;
-            sparkline._timer.Stop();
-            sparkline.InvalidateVisual();
-            return;
-        }
-
-        sparkline._from = (double[])sparkline._display.Clone();
-        sparkline._target = values;
-        sparkline._startedAt = Stopwatch.GetTimestamp();
-        sparkline._timer.Start();
+        var ratio = (_display[index] - minimum) / (maximum - minimum);
+        return new Point(index * step, bottom - ratio * (bottom - top));
     }
 
-    private void Step()
-    {
-        var elapsed = Stopwatch.GetElapsedTime(_startedAt).TotalMilliseconds;
-        var progress = Math.Min(1, elapsed / TransitionMilliseconds);
-        var eased = 1 - Math.Pow(1 - progress, 3);
-
-        for (var index = 0; index < _display.Length; index++)
-        {
-            _display[index] = _from[index] + (_target[index] - _from[index]) * eased;
-        }
-
-        InvalidateVisual();
-
-        if (progress >= 1)
-        {
-            _display = (double[])_target.Clone();
-            _timer.Stop();
-            InvalidateVisual();
-        }
-    }
-
-    private void EnsureBrushes(SolidColorBrush accent, Color color)
+    private void EnsureBrushes(SolidColorBrush accent)
     {
         if (ReferenceEquals(_cachedAccent, accent) && _linePen is not null)
         {
@@ -182,7 +153,7 @@ public sealed class Sparkline : FrameworkElement
         }
 
         _cachedAccent = accent;
-
+        var color = accent.Color;
         var fill = new LinearGradientBrush(
             Color.FromArgb(52, color.R, color.G, color.B),
             Color.FromArgb(0, color.R, color.G, color.B),
@@ -203,13 +174,12 @@ public sealed class Sparkline : FrameworkElement
         var halo = new SolidColorBrush(Color.FromArgb(60, color.R, color.G, color.B));
         halo.Freeze();
         _haloBrush = halo;
-
         var dot = new SolidColorBrush(color);
         dot.Freeze();
         _dotBrush = dot;
     }
 
-    private static Brush DefaultAccent()
+    private static SolidColorBrush DefaultAccent()
     {
         var brush = new SolidColorBrush(Color.FromRgb(0x3D, 0xDC, 0x84));
         brush.Freeze();

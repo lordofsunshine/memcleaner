@@ -13,8 +13,6 @@ public sealed class AnimatedChannel
 
     public double Value { get; private set; }
 
-    public bool IsRunning => _running;
-
     public void Jump(double value)
     {
         Value = value;

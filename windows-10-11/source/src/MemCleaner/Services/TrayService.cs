@@ -107,7 +107,7 @@ public sealed class TrayService : IDisposable
         }
 
         _tooltip = text;
-        _icon.Text = text.Length > 120 ? text[..120] : text;
+        _icon.Text = text.Length > 63 ? text[..63] : text;
     }
 
     public void Notify(string message)
@@ -126,7 +126,7 @@ public sealed class TrayService : IDisposable
 
             if (stream is null)
             {
-                return Drawing.SystemIcons.Application;
+                return (Drawing.Icon)Drawing.SystemIcons.Application.Clone();
             }
 
             using var memory = new MemoryStream();
@@ -136,8 +136,8 @@ public sealed class TrayService : IDisposable
         }
         catch (Exception error)
         {
-            LogService.Error("Не удалось загрузить значок для трея", error);
-            return Drawing.SystemIcons.Application;
+            LogService.Error("Could not load the tray icon.", error);
+            return (Drawing.Icon)Drawing.SystemIcons.Application.Clone();
         }
     }
 
