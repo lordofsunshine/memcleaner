@@ -147,7 +147,14 @@ public sealed class AutostartService
                 TaskLogonInteractiveToken,
                 null);
             ReleaseCom(registeredTask);
-            DeleteOwnedTask(taskFolder, BuildLegacyTaskName());
+            try
+            {
+                DeleteOwnedTask(taskFolder, BuildLegacyTaskName());
+            }
+            catch (Exception error) when (error is not OutOfMemoryException and not StackOverflowException and not AccessViolationException)
+            {
+                LogService.Warn("The legacy startup task could not be removed: " + error.Message);
+            }
             LogService.Info("The scheduled startup task was registered.");
             return new AutostartResult(true, string.Empty);
         }
@@ -223,11 +230,23 @@ public sealed class AutostartService
             task = folder.GetTask(name);
             return true;
         }
-        catch (COMException error) when (IsTaskNotFound(error.HResult))
+        catch (Exception error) when (IsTaskNotFound(error))
         {
             task = null;
             return false;
         }
+    }
+
+    private static bool IsTaskNotFound(Exception error)
+    {
+        for (var current = error; current is not null; current = current.InnerException)
+        {
+            if (IsTaskNotFound(current.HResult))
+            {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static bool IsTaskNotFound(int hresult)
