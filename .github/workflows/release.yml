@@ -172,9 +172,7 @@ jobs:
           mkdir -p release
           find artifacts -name '*.exe' -exec cp {} release/ \;
           ls -la release
-          cd release
-          sha256sum *.exe > SHA256SUMS.txt
-          cat SHA256SUMS.txt
+          (cd release && sha256sum *.exe > SHA256SUMS.txt && cat SHA256SUMS.txt)
           python3 - <<'PY'
           import os, pathlib, re
 
